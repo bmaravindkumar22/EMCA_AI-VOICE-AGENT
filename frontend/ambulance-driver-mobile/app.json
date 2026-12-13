@@ -1,0 +1,24 @@
+{
+  "expo": {
+    "name": "108 Ambulance Driver",
+    "slug": "ambulance-driver-mobile",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "platforms": ["ios", "android", "web"],
+    "ios": {
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Shares ambulance GPS location with hospital emergency dispatch.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Streams live ambulance GPS heartbeats while on duty."
+      }
+    },
+    "android": {
+      "permissions": [
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION"
+      ]
+    }
+  }
+}

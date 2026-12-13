@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="ta">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>108 Emergency Ambulance Location | அவசர ஆம்புலன்ஸ்</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <main class="wrap">
+    <section class="card">
+      <header class="top">
+        <span class="badge">SOS · 108 EMERGENCY</span>
+        <div class="lang-group">
+          <button class="lang-btn" data-lang="ta" type="button">தமிழ்</button>
+          <button class="lang-btn" data-lang="hi" type="button">हिन्दी</button>
+          <button class="lang-btn" data-lang="en" type="button">EN</button>
+        </div>
+      </header>
+
+      <div id="warnBox" class="warn" hidden></div>
+      <h1 id="title"></h1>
+      <p id="subtitle"></p>
+
+      <button class="btn-primary" id="shareBtn" type="button"></button>
+      <button class="btn-secondary" id="manualToggleBtn" type="button"></button>
+
+      <div class="status" id="statusBox" role="status" aria-live="polite"></div>
+
+      <section class="fallback" id="fallbackBox" hidden>
+        <label id="landmarkLabel" for="landmarkInput"></label>
+        <input id="landmarkInput" type="text" placeholder="e.g. Near Anna Nagar Arch / Metro Pillar 42" />
+        <div class="pin-pad" id="pinPad" aria-label="Pin offset adjuster">
+          <div class="pin-header">
+            <span id="pinLabel">Map Pin (Tap/Drag offset or edit coordinates)</span>
+            <span id="coordReadout">13.08270, 80.27070</span>
+          </div>
+          <div class="grid2">
+            <div>
+              <label for="latInput">Latitude</label>
+              <input id="latInput" type="number" step="0.00001" value="13.08270" />
+            </div>
+            <div>
+              <label for="lngInput">Longitude</label>
+              <input id="lngInput" type="number" step="0.00001" value="80.27070" />
+            </div>
+          </div>
+        </div>
+        <button class="btn-primary" id="confirmManualBtn" type="button"></button>
+      </section>
+
+      <section class="dispatch-box" id="dispatchBox" hidden>
+        <h2 id="dispatchTitle"></h2>
+        <div class="meta" id="dispatchMeta"></div>
+      </section>
+    </section>
+  </main>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
