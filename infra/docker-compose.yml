@@ -1,0 +1,68 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    container_name: medical_postgis
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-medical}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-medical_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-medical_dispatch}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../backend/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-medical} -d ${POSTGRES_DB:-medical_dispatch}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: medical_redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  dispatch-api:
+    build:
+      context: ../backend/dispatch-api
+      dockerfile: Dockerfile
+    container_name: medical_dispatch_api
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-medical}:${POSTGRES_PASSWORD:-medical_pass}@postgres:5432/${POSTGRES_DB:-medical_dispatch}
+      REDIS_URL: redis://redis:6379/0
+      VOICE_ORCHESTRATOR_URL: http://voice-orchestrator:8080
+      DISPATCH_HOST: 0.0.0.0
+      DISPATCH_PORT: 8081
+    ports:
+      - "8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  voice-orchestrator:
+    build:
+      context: ../backend/voice-orchestrator
+      dockerfile: Dockerfile
+    container_name: medical_voice_orchestrator
+    env_file:
+      - ../.env
+    environment:
+      DISPATCH_API_URL: http://dispatch-api:8081
+    ports:
+      - "8080:8080"
+    depends_on:
+      - dispatch-api
+
+volumes:
+  pgdata:
