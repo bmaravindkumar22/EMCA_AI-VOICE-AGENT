@@ -1,24 +1,48 @@
 {
   "expo": {
-    "name": "108 Ambulance Driver",
+    "name": "Ambulance Driver",
     "slug": "ambulance-driver-mobile",
     "version": "0.1.0",
     "orientation": "portrait",
-    "userInterfaceStyle": "dark",
-    "platforms": ["ios", "android", "web"],
+    "userInterfaceStyle": "light",
+    "platforms": [
+      "ios",
+      "android"
+    ],
     "ios": {
       "supportsTablet": false,
       "infoPlist": {
         "NSLocationWhenInUseUsageDescription": "Shares ambulance GPS location with hospital emergency dispatch.",
-        "NSLocationAlwaysAndWhenInUseUsageDescription": "Streams live ambulance GPS heartbeats while on duty."
-      }
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Streams live ambulance GPS heartbeats while on duty.",
+        "UIBackgroundModes": [
+          "location",
+          "remote-notification"
+        ]
+      },
+      "bundleIdentifier": "org.emca.ambulancedriver"
     },
     "android": {
       "permissions": [
         "ACCESS_FINE_LOCATION",
         "ACCESS_COARSE_LOCATION",
-        "ACCESS_BACKGROUND_LOCATION"
-      ]
-    }
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION",
+        "POST_NOTIFICATIONS"
+      ],
+      "package": "org.emca.ambulancedriver"
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-notifications",
+      [
+        "expo-location",
+        {
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
+        }
+      ],
+      "expo-asset"
+    ]
   }
 }

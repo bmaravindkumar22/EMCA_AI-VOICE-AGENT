@@ -95,6 +95,10 @@ async def driver_websocket(websocket: WebSocket, ambulance_id: str) -> None:
             }
         )
 
+        offer = c.allocator.open_offer(ambulance_id)
+        if offer:
+            await websocket.send_json({"event_type": "dispatch.offer", "ambulance_id": ambulance_id, "payload": offer})
+
         while True:
             raw = await websocket.receive_text()
             try:

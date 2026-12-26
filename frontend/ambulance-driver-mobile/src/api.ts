@@ -1,77 +1,60 @@
+import { Session } from "./session";
 import { AmbulanceStatus, AmbulanceUnit } from "./types";
 
-export async function fetchFleet(apiBase: string): Promise<AmbulanceUnit[]> {
-  const res = await fetch(`${apiBase.replace(/\/$/, "")}/api/v1/ambulances`);
-  if (!res.ok) throw new Error(`Failed to fetch fleet (${res.status})`);
-  const data = await res.json();
-  return data.ambulances || [];
+export class SignedOut extends Error {}
+
+async function call<T>(session: Session, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${session.apiBase}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.token}` },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  if (res.status === 401) throw new SignedOut("Sign in again");
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
+  return data as T;
 }
 
+export async function login(apiBase: string, username: string, password: string): Promise<Session> {
+  const base = apiBase.trim().replace(/\/$/, "");
+  const data = await call<{ token: string; role: string }>(
+    { apiBase: base, token: "" },
+    "/api/v1/auth/login",
+    { username, password }
+  ).catch((err) => {
+    throw err instanceof SignedOut ? new Error("Wrong name or password") : err;
+  });
+  if (data.role !== "driver") throw new Error("This account is for the hospital desk");
+  return { apiBase: base, token: data.token };
+}
+
+export const fetchMe = (s: Session) => call<{ ambulance: AmbulanceUnit }>(s, "/api/v1/auth/me");
+
+export const savePushToken = (s: Session, push_token: string) =>
+  call(s, "/api/v1/auth/push-token", { push_token });
+
 export async function setDriverStatus(
-  apiBase: string,
+  s: Session,
   ambulanceId: string,
   status: AmbulanceStatus,
   lat?: number,
   lng?: number
 ): Promise<AmbulanceUnit> {
-  const res = await fetch(`${apiBase.replace(/\/$/, "")}/api/v1/driver/status`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ambulance_id: ambulanceId, status, lat, lng })
-  });
-  if (!res.ok) throw new Error(`Status update failed (${res.status})`);
-  const data = await res.json();
-  return data.ambulance;
+  const body = { ambulance_id: ambulanceId, status, lat, lng };
+  return (await call<{ ambulance: AmbulanceUnit }>(s, "/api/v1/driver/status", body)).ambulance;
 }
 
-export async function sendLocationHeartbeat(
-  apiBase: string,
-  ambulanceId: string,
+export const sendLocation = (
+  s: Session,
+  ambulance_id: string,
   lat: number,
   lng: number,
-  heading = 0,
-  speedKmh = 0
-): Promise<void> {
-  await fetch(`${apiBase.replace(/\/$/, "")}/api/v1/driver/location`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ambulance_id: ambulanceId,
-      lat,
-      lng,
-      heading,
-      speed_kmh: speedKmh
-    })
-  });
-}
+  heading: number,
+  speed_kmh: number
+) => call(s, "/api/v1/driver/location", { ambulance_id, lat, lng, heading, speed_kmh });
 
-export async function respondToOffer(
-  apiBase: string,
-  offerId: string,
-  ambulanceId: string,
-  decision: "ACCEPT" | "REJECT"
-): Promise<void> {
-  const res = await fetch(
-    `${apiBase.replace(/\/$/, "")}/api/v1/driver/dispatch/${encodeURIComponent(offerId)}/respond`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ambulance_id: ambulanceId, decision })
-    }
-  );
-  if (!res.ok) throw new Error(`Offer response failed (${res.status})`);
-}
+export const respondToOffer = (s: Session, offerId: string, ambulance_id: string, decision: "ACCEPT" | "REJECT") =>
+  call(s, `/api/v1/driver/dispatch/${encodeURIComponent(offerId)}/respond`, { ambulance_id, decision });
 
-export async function postTripStatus(
-  apiBase: string,
-  ambulanceId: string,
-  tripStatus: string,
-  notes = ""
-): Promise<void> {
-  const res = await fetch(`${apiBase.replace(/\/$/, "")}/api/v1/driver/trip-status`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ambulance_id: ambulanceId, trip_status: tripStatus, notes })
-  });
-  if (!res.ok) throw new Error(`Trip status failed (${res.status})`);
-}
+export const postTripStatus = (s: Session, ambulance_id: string, trip_status: string) =>
+  call(s, "/api/v1/driver/trip-status", { ambulance_id, trip_status });

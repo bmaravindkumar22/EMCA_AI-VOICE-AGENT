@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.dependencies import DispatchContainer, get_container
 from app.models.schemas import (
@@ -16,7 +16,16 @@ from app.models.schemas import (
     TripStatusRequest,
 )
 
-router = APIRouter(prefix="/api/v1/driver", tags=["driver"])
+async def own_ambulance_only(request: Request) -> None:
+    principal = request.state.principal
+    if principal["role"] != "driver":
+        return
+    body = await request.json()
+    if body.get("ambulance_id") != principal["ambulance_id"]:
+        raise HTTPException(status_code=403, detail="That is not your ambulance")
+
+
+router = APIRouter(prefix="/api/v1/driver", tags=["driver"], dependencies=[Depends(own_ambulance_only)])
 
 _TRIP_STATUS_MAP: dict[str, tuple[AmbulanceStatus, IncidentStatus]] = {
     "EN_ROUTE_SCENE": (AmbulanceStatus.EN_ROUTE_SCENE, IncidentStatus.AMBULANCE_EN_ROUTE),

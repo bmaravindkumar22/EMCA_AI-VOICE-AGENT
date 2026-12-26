@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0e2740" />
+  <title>Ambulance driver</title>
+  <link rel="icon" href="/driver/ambulance.svg" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anek+Latin:wght@400;600;800&family=Anek+Tamil:wght@400;600;800&family=Anek+Devanagari:wght@400;600;800&display=swap" />
+  <link rel="stylesheet" href="/driver/style.css" />
+</head>
+<body>
+  <form id="signin" hidden>
+    <div class="brand"><img src="/driver/ambulance.svg" alt="" /><h1>Ambulance driver</h1></div>
+    <label>Name <input name="username" autocomplete="username" autocapitalize="none" required /></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required /></label>
+    <p class="error" id="signinError" role="alert"></p>
+    <button class="big red">Sign in</button>
+  </form>
+
+  <div id="app" hidden>
+    <header>
+      <div><h1 id="vehicle">Loading</h1><p id="driver"></p></div>
+      <span id="link" class="chip bad">Not connected</span>
+    </header>
+
+    <main>
+      <p class="notice" id="notice" role="status" hidden></p>
+
+      <section class="duty" id="dutyCard">
+        <div><p class="label">Duty</p><p class="state" id="state">Off duty</p><p class="label" id="gps">No GPS position yet</p></div>
+        <button class="big green" id="duty">Go on duty</button>
+      </section>
+
+      <section class="offer" id="offer" hidden>
+        <p class="timer"><b id="countdown">15</b> seconds to answer</p>
+        <h2 id="offerSeverity"></h2>
+        <p class="where" id="offerWhere"></p>
+        <p id="offerDetail"></p>
+        <div class="row">
+          <button class="big grey" id="decline">Decline</button>
+          <button class="big green" id="accept">Accept</button>
+        </div>
+      </section>
+
+      <section class="job" id="job" hidden>
+        <p class="band" id="jobSeverity"></p>
+        <h2 id="jobWhere"></h2>
+        <p class="away" id="jobAway" hidden></p>
+        <p id="jobSummary"></p>
+        <div class="row">
+          <a class="big blue" id="directions" target="_blank" rel="noopener">Directions</a>
+          <a class="big navy" id="call">Call the caller</a>
+        </div>
+        <ol id="steps"></ol>
+      </section>
+
+      <div id="map" aria-label="Map of your position and the accident"></div>
+
+      <section class="waiting" id="waiting">
+        <img src="/driver/ambulance.svg" alt="" />
+        <p id="waitingText">Go on duty to receive jobs.</p>
+      </section>
+
+      <button class="plain" id="signout">Sign out</button>
+    </main>
+  </div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="/driver/app.js"></script>
+</body>
+</html>

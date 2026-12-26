@@ -34,8 +34,10 @@ def parse_exotel_message(raw_message: str) -> ExotelInboundEvent:
         start_obj = data.get("start", {})
         media_fmt = start_obj.get("media_format", {})
         sample_rate = int(media_fmt.get("sample_rate", 8000))
-        call_sid = start_obj.get("call_sid") or data.get("call_sid") or stream_sid or "unknown-call"
-        caller = start_obj.get("from") or start_obj.get("caller") or "+919876543210"
+        call_sid = start_obj.get("call_sid") or data.get("call_sid") or stream_sid
+        caller = start_obj.get("from") or start_obj.get("caller")
+        if not call_sid or not caller:
+            raise ValueError("Exotel start event is missing call_sid or caller number")
         return ExotelInboundEvent(
             event="start",
             stream_sid=stream_sid,

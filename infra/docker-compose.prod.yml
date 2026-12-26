@@ -1,0 +1,64 @@
+# Production additions. Run from the repo root:
+#   docker compose --env-file .env -f infra/docker-compose.yml -f infra/docker-compose.prod.yml up -d --build
+# Only the HTTPS proxy is reachable from outside.
+services:
+  postgres:
+    restart: unless-stopped
+    ports: !reset []
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set a strong POSTGRES_PASSWORD in .env}
+
+  redis:
+    restart: unless-stopped
+    ports: !reset []
+
+  dispatch-api:
+    restart: unless-stopped
+    ports: !reset []
+
+  voice-orchestrator:
+    restart: unless-stopped
+    ports: !reset []
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      VOICE_DOMAIN: ${VOICE_DOMAIN:?set VOICE_DOMAIN in .env}
+      DISPATCH_DOMAIN: ${DISPATCH_DOMAIN:?set DISPATCH_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - voice-orchestrator
+      - dispatch-api
+
+  backup:
+    image: postgis/postgis:16-3.4
+    restart: unless-stopped
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGUSER: ${POSTGRES_USER:-medical}
+      PGDATABASE: ${POSTGRES_DB:-medical_dispatch}
+    volumes:
+      - ../backups:/backups
+      - ./backup.sh:/backup.sh:ro
+    entrypoint: ["sh", "/backup.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  monitor:
+    image: curlimages/curl:8.11.1
+    restart: unless-stopped
+    environment:
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    volumes:
+      - ./monitor.sh:/monitor.sh:ro
+    entrypoint: ["sh", "/monitor.sh"]
+
+volumes:
+  caddy_data:

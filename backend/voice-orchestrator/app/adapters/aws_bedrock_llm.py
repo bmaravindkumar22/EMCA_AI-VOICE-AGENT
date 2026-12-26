@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from typing import Any
 
 from app.config import Settings
-
-logger = logging.getLogger(__name__)
+from app.errors import ProviderError
 
 
 class AWSBedrockNovaAdapter:
@@ -18,7 +16,6 @@ class AWSBedrockNovaAdapter:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._client: Any = None
-        self._access_denied: bool = False
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -37,10 +34,10 @@ class AWSBedrockNovaAdapter:
         messages: list[dict[str, str]],
         max_tokens: int = 180,
         temperature: float = 0.2,
-    ) -> str | None:
+    ) -> str:
         """Invoke AWS Bedrock Nova Converse API synchronously."""
-        if not self.settings.aws_configured or self._access_denied:
-            return None
+        if not self.settings.aws_configured:
+            raise ProviderError("aws_bedrock", "AWS credentials are not set")
 
         bedrock_messages = [
             {
@@ -51,7 +48,7 @@ class AWSBedrockNovaAdapter:
             if m.get("content", "").strip()
         ]
         if not bedrock_messages:
-            return None
+            raise ProviderError("aws_bedrock", "no message to send")
 
         try:
             client = self._get_client()
@@ -65,14 +62,12 @@ class AWSBedrockNovaAdapter:
                 },
             )
             blocks = resp.get("output", {}).get("message", {}).get("content", [])
-            text_parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("text")]
-            joined = "\n".join(text_parts).strip()
-            return joined or None
+            joined = "\n".join(b["text"] for b in blocks if isinstance(b, dict) and b.get("text")).strip()
         except Exception as exc:
-            if "AccessDeniedException" in str(exc):
-                self._access_denied = True
-            logger.warning("AWS Bedrock Nova converse failed: %s", exc)
-            return None
+            raise ProviderError("aws_bedrock", str(exc)) from exc
+        if not joined:
+            raise ProviderError("aws_bedrock", "empty reply")
+        return joined
 
     async def async_converse(
         self,
@@ -80,7 +75,7 @@ class AWSBedrockNovaAdapter:
         messages: list[dict[str, str]],
         max_tokens: int = 180,
         temperature: float = 0.2,
-    ) -> str | None:
+    ) -> str:
         """Non-blocking wrapper around boto3 Bedrock Converse."""
         return await asyncio.to_thread(
             self.converse,

@@ -51,40 +51,34 @@ EMOTION_ADAPTATIONS: dict[EmotionState, VoiceAdaptation] = {
         tone="warm_efficient",
         pause_sensitivity="normal",
         polly_rate_ssml="100%",
-        conversational_strategy="Collect all 5 triage fields + confirm SMS link quickly.",
+        conversational_strategy="They are steady. Be warm and clear, and keep things moving.",
     ),
     EmotionState.ANXIOUS_URGENT: VoiceAdaptation(
         emotion_state=EmotionState.ANXIOUS_URGENT,
-        pace=0.92,
+        pace=0.97,
         pitch_shift=-0.05,
         tone="reassuring_concise",
         pause_sensitivity="normal",
-        polly_rate_ssml="92%",
-        conversational_strategy="Acknowledge urgency first ('உதவி உடனே வருது'), ask one question at a time.",
+        polly_rate_ssml="97%",
+        conversational_strategy="They are worried. Show you understand the hurry, then give them one thing to do.",
     ),
     EmotionState.HIGH_PANIC: VoiceAdaptation(
         emotion_state=EmotionState.HIGH_PANIC,
-        pace=0.85,
+        pace=0.93,
         pitch_shift=-0.12,
         tone="calm_lower_register",
         pause_sensitivity="normal",
-        polly_rate_ssml="85%",
-        conversational_strategy=(
-            "De-escalate in 1 sentence, ask yes/no questions only, "
-            "prioritize SMS location + dispatch before detailed questions."
-        ),
+        polly_rate_ssml="93%",
+        conversational_strategy="They are panicking. Steady them first with one short, warm sentence, then one very simple question or step.",
     ),
     EmotionState.SHOCK_SILENT: VoiceAdaptation(
         emotion_state=EmotionState.SHOCK_SILENT,
-        pace=0.88,
+        pace=0.93,
         pitch_shift=-0.08,
         tone="soft_gentle",
         pause_sensitivity="low",
-        polly_rate_ssml="88%",
-        conversational_strategy=(
-            "Gentle check-in: reassure caller it is okay if they cannot speak, "
-            "just tap the SMS location link."
-        ),
+        polly_rate_ssml="93%",
+        conversational_strategy="They have gone quiet. Speak softly, say you are still here, and ask for one tiny thing.",
     ),
 }
 
@@ -160,6 +154,12 @@ class TriageRecord:
 
     # SMS & Location
     sms_sent: bool = False
+    sms_failures: int = 0
+    desk_alerted: bool = False
+    sms_disabled: bool = False
+    closing: bool = False  # ambulance assigned and announced, the call is being ended
+    area_name: str = ""
+    landmark_not_found: str = ""
     location_token: str | None = None
     location_url: str | None = None
     location_status: str = "PENDING"  # PENDING | RECEIVED | MANUAL | FAILED

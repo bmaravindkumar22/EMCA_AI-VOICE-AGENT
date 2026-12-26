@@ -14,6 +14,7 @@ if str(_DISPATCH_DIR) not in sys.path:
 
 from app.config import Settings
 from app.main import create_app
+from tests.fakes import FakeETA, InMemoryDispatchRepository, InMemoryLockAndTokenStore
 
 
 class TestDispatchAPI(unittest.TestCase):
@@ -21,12 +22,18 @@ class TestDispatchAPI(unittest.TestCase):
         self.settings = Settings(
             offer_timeout_seconds=1.0,
             max_dispatch_attempts=3,
-            seed_demo_fleet=True,
+            auth_secret="a" * 32,
+            service_key="s" * 32,
         )
-        self.app = create_app(self.settings)
+        self.app = create_app(
+            self.settings,
+            repo=InMemoryDispatchRepository(),
+            locks=InMemoryLockAndTokenStore(),
+            eta=FakeETA(self.settings),
+        )
 
     def test_health_and_seeded_fleet(self) -> None:
-        with TestClient(self.app) as client:
+        with TestClient(self.app, headers={"X-Service-Key": "s" * 32}) as client:
             health = client.get("/health")
             self.assertEqual(health.status_code, 200)
             data = health.json()
@@ -40,7 +47,7 @@ class TestDispatchAPI(unittest.TestCase):
             self.assertEqual(len(ambulances), 4)
 
     def test_full_emergency_dispatch_lifecycle_and_websockets(self) -> None:
-        with TestClient(self.app) as client:
+        with TestClient(self.app, headers={"X-Service-Key": "s" * 32}) as client:
             hospital_id = "11111111-1111-1111-1111-111111111101"
             driver_amb_id = "22222222-2222-2222-2222-222222222101"
 
@@ -83,7 +90,7 @@ class TestDispatchAPI(unittest.TestCase):
                             "breathing_status": "BREATHING",
                             "bleeding_status": "HEAVY",
                             "suspected_injuries": ["HEAD_TRAUMA"],
-                            "hospital_prep_requirements": ["Trauma Bay 1", "Blood Bank O- Ready"],
+                            "hospital_prep_requirements": ["Trauma Bay 1", "Ask blood bank for O negative"],
                         },
                     )
                     ev_triage = hosp_ws.receive_json()

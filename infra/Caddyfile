@@ -1,0 +1,8 @@
+# Caddy gets and renews HTTPS certificates for both names by itself.
+{$VOICE_DOMAIN} {
+	reverse_proxy voice-orchestrator:8080
+}
+
+{$DISPATCH_DOMAIN} {
+	reverse_proxy dispatch-api:8081
+}

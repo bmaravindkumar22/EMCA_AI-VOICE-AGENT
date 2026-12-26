@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Voice agent test call</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anek+Latin:wght@400;600;800&family=Anek+Tamil:wght@400;600;800&family=Anek+Devanagari:wght@400;600;800&display=swap" />
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #eef1f4; color: #14202b; font: 15px/1.5 system-ui, "Noto Sans Tamil", sans-serif; }
+  [hidden] { display: none !important; }
+  #signin { display: grid; gap: 14px; max-width: 360px; margin: 12vh auto; padding: 28px; background: #fff; border-top: 8px solid #c4261d; }
+  #signin label { display: grid; gap: 4px; font-weight: 600; }
+  #signinError { margin: 0; color: #c4261d; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 20px; background: #fff; border-bottom: 1px solid #d5dce3; }
+  h1 { margin: 0; font-size: 18px; }
+  h2 { margin: 0 0 8px; font-size: 15px; }
+  main { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 1px; background: #d5dce3; min-height: calc(100vh - 60px); }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  section { background: #fff; padding: 20px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  select, input, button { font: inherit; padding: 8px 12px; border: 1px solid #b8c2cc; border-radius: 6px; background: #fff; color: #14202b; }
+  button { cursor: pointer; font-weight: 600; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: #1b59b5; border-color: #1b59b5; color: #fff; }
+  :focus-visible { outline: 3px solid #1b59b5; outline-offset: 2px; }
+  #transcript { height: 52vh; overflow-y: auto; margin: 16px 0; border-block: 1px solid #d5dce3; }
+  .line { display: grid; grid-template-columns: 64px 1fr; gap: 12px; padding: 10px 0; border-bottom: 1px solid #edf0f3; }
+  .line b { font-size: 13px; color: #5a6875; }
+  .line.agent b { color: #1b59b5; }
+  .line small { display: block; color: #5a6875; }
+  #errors { margin: 0; padding: 0; list-style: none; }
+  #errors li { border-left: 4px solid #c4261d; background: #fbeceb; padding: 8px 12px; margin-bottom: 8px; overflow-wrap: anywhere; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 20px; margin: 0 0 24px; }
+  dt { color: #5a6875; }
+  dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+
+  /* Shared dispatch look */
+  body { background: #e6edf3; font: 16px/1.5 "Anek Latin", "Anek Tamil", "Anek Devanagari", system-ui, sans-serif; }
+  section { box-shadow: 0 10px 28px -22px rgb(14 39 64 / .6); }
+  .line { font-size: 17px; }
+  dt { font-size: 14px; }
+  header { border: 0; color: #fff; padding: 14px 20px 20px; background: repeating-linear-gradient(135deg, #f5c400 0 14px, #d7261e 14px 28px) bottom / 100% 6px no-repeat, #0e2740; }
+  h1 { font-size: 20px; }
+  header button, header select, header input { border: 0; border-radius: 8px; color: #14202b; }
+  header button.primary { background: #f5c400; color: #14202b; }
+  main { background: none; gap: 14px; padding: 14px; }
+  section { border-radius: 16px; }
+  button, select, input { border-radius: 10px; }
+  #mic { background: #d7261e; border-color: #d7261e; color: #fff; }
+  #transcript { border: 0; display: flex; flex-direction: column; gap: 10px; }
+  .line { display: block; max-width: 80%; border: 0; border-radius: 4px 14px 14px 14px; background: #e6edf3; padding: 10px 14px; }
+  .line.agent { align-self: flex-end; border-radius: 14px 4px 14px 14px; background: #dce9fb; }
+  .line b { display: block; }
+  dl { background: #f4f7fa; border-radius: 12px; padding: 12px 14px; }
+  dl:empty { display: none; }
+  #signin { border: 0; border-radius: 18px; box-shadow: 0 20px 40px -24px rgb(14 39 64 / .6); }
+  #signin::before { content: ""; height: 14px; margin: -28px -28px 6px; border-radius: 18px 18px 0 0; background: repeating-linear-gradient(135deg, #f5c400 0 14px, #d7261e 14px 28px); }
+</style>
+</head>
+<body>
+<form id="signin" hidden>
+  <h1>Sign in to the test console</h1>
+  <label>Name <input name="username" autocomplete="username" required /></label>
+  <label>Password <input name="password" type="password" autocomplete="current-password" required /></label>
+  <p id="signinError" role="alert"></p>
+  <button class="primary">Sign in</button>
+</form>
+<div id="app" hidden>
+<header>
+  <h1>Voice agent test call</h1>
+  <div class="row">
+    <select id="lang" aria-label="Call language">
+      <option value="ta-IN">Tamil</option>
+      <option value="hi-IN">Hindi</option>
+      <option value="en-IN">English</option>
+    </select>
+    <input id="phone" type="tel" placeholder="Caller number, +91…" aria-label="Caller number" />
+    <button class="primary" id="start">Start call</button>
+    <button id="end" disabled>End call</button>
+  </div>
+</header>
+<main>
+  <section>
+    <ul id="errors" role="alert"></ul>
+    <div class="row">
+      <button id="mic" disabled>Turn microphone on</button>
+      <label><input type="checkbox" id="headphones" /> I'm using headphones (let me interrupt)</label>
+      <span id="micState">Start a call and just talk. The call sends a real SMS to the number above.</span>
+    </div>
+    <div id="transcript" aria-live="polite"></div>
+    <form class="row" id="textForm">
+      <input id="text" placeholder="Or type what the caller says" style="flex:1" aria-label="Caller text" />
+      <button id="send" disabled>Send</button>
+    </form>
+  </section>
+  <section>
+    <h2>This call</h2>
+    <dl>
+      <dt>Caller sounds</dt><dd id="emotion">-</dd>
+      <dt>Severity</dt><dd id="severity">-</dd>
+      <dt>Conscious</dt><dd id="conscious">-</dd>
+      <dt>Breathing</dt><dd id="breathing">-</dd>
+      <dt>Bleeding</dt><dd id="bleeding">-</dd>
+      <dt>Patients</dt><dd id="patients">-</dd>
+      <dt>Location link</dt><dd id="link">Not sent</dd>
+      <dt>Location</dt><dd id="location">-</dd>
+      <dt>Ambulance</dt><dd id="ambulance">Not assigned</dd>
+    </dl>
+    <h2>Services</h2>
+    <button id="check">Check services</button>
+    <dl id="services" style="margin-top:12px"></dl>
+  </section>
+</main>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const wsBase = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}`;
+const LABELS = { HIGH_PANIC: "panicking", URGENT_STRESSED: "stressed", CALM_FOCUSED: "calm", SHOCK_SILENT: "gone quiet" };
+const words = (v) => (v ? LABELS[v] || String(v).replaceAll("_", " ").toLowerCase() : "-");
+let ws, events, ctx, source, processor, stream;
+let playing = [], chunks = [], speaking = false, lastVoice = 0, nextAt = 0, quietUntil = 0, loudRun = 0, noise = 0.005;
+let token = sessionStorage.getItem("token") || "";
+const openSocket = (path) => new WebSocket(`${wsBase}${path}`, ["bearer", token]);
+
+function showSignIn(yes) {
+  $("signin").hidden = !yes;
+  $("app").hidden = yes;
+}
+showSignIn(!token);
+
+$("signin").onsubmit = async (e) => {
+  e.preventDefault();
+  $("signinError").textContent = "";
+  try {
+    const res = await fetch("/api/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.fromEntries(new FormData(e.target)))
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `Sign in failed (${res.status})`);
+    if (data.role !== "staff") throw new Error("This account is for the driver app");
+    token = data.token;
+    sessionStorage.setItem("token", token);
+    e.target.reset();
+    showSignIn(false);
+  } catch (err) {
+    console.error(err);
+    $("signinError").textContent = err.message;
+  }
+};
+
+function signOut() {
+  token = "";
+  sessionStorage.removeItem("token");
+  showSignIn(true);
+}
+
+function showError(text) {
+  console.error(text);
+  const li = document.createElement("li");
+  li.textContent = text;
+  $("errors").prepend(li);
+}
+
+function addLine(who, text, english) {
+  const row = document.createElement("div");
+  row.className = `line ${who.toLowerCase()}`;
+  const b = document.createElement("b");
+  b.textContent = who;
+  const body = document.createElement("div");
+  body.textContent = text;
+  if (english && english !== text) {
+    const s = document.createElement("small");
+    s.textContent = english;
+    body.append(s);
+  }
+  row.append(b, body);
+  $("transcript").append(row);
+  $("transcript").scrollTop = $("transcript").scrollHeight;
+}
+
+function setLive(live) {
+  $("start").disabled = live;
+  for (const id of ["end", "mic", "send"]) $(id).disabled = !live;
+}
+
+function stopAudio() {
+  playing.forEach((s) => { s.onended = null; s.stop(); });
+  playing = [];
+  nextAt = 0;
+  quietUntil = performance.now() + 400;
+}
+
+function micStatus() {
+  if (stream) $("micState").textContent = playing.length ? "Agent is speaking." : "Listening. Just talk, and pause when you finish.";
+}
+
+// Replies play one after another, so a new one never cuts off the sentence being spoken.
+function play(msg) {
+  if (!msg.audio_b64) return;
+  const bytes = Uint8Array.from(atob(msg.audio_b64), (c) => c.charCodeAt(0));
+  const view = new DataView(bytes.buffer);
+  const buffer = ctx.createBuffer(1, bytes.length >> 1, msg.sample_rate);
+  const out = buffer.getChannelData(0);
+  for (let i = 0; i < out.length; i++) out[i] = view.getInt16(i * 2, true) / 32768;
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(ctx.destination);
+  src.onended = () => {
+    playing = playing.filter((s) => s !== src);
+    if (playing.length) return;
+    quietUntil = performance.now() + 400; // let the speaker's echo die before listening
+    micStatus();
+    ws?.readyState === 1 && ws.send(JSON.stringify({ type: "playback_ended" }));
+  };
+  playing.push(src);
+  nextAt = Math.max(ctx.currentTime, nextAt);
+  src.start(nextAt);
+  nextAt += buffer.duration;
+  micStatus();
+}
+
+function showTriage(t) {
+  $("severity").textContent = words(t.triage_severity);
+  $("conscious").textContent = words(t.consciousness_status);
+  $("breathing").textContent = words(t.breathing_status);
+  $("bleeding").textContent = words(t.bleeding_status);
+  $("patients").textContent = t.patient_count ?? "-";
+}
+
+function onEvent({ event_type, payload: p }) {
+  if (event_type === "system.error") showError(p.detail);
+  if (event_type === "incident.emotion_updated") $("emotion").textContent = words(p.emotion_state);
+  if (event_type === "transcript.delta" && p.speaker === "CALLER") addLine("Caller", p.text_original);
+  if (p.triage) showTriage(p.triage);
+  if (event_type === "sms.sent") {
+    const a = document.createElement("a");
+    a.href = `/l/${p.location_token}`;
+    a.target = "_blank";
+    a.textContent = "Sent. Open the caller's page";
+    $("link").replaceChildren(a);
+  }
+  if (event_type === "incident.location_locked") $("location").textContent = p.address_text;
+  if (event_type === "ambulance.assigned") $("ambulance").textContent = `${p.vehicle_number}, ${p.eta_minutes} min, ${p.driver_name}`;
+}
+
+$("start").onclick = () => {
+  const phone = $("phone").value.trim();
+  if (!phone) return showError("Enter the caller's phone number first.");
+  ctx ??= new AudioContext();
+  ctx.resume();
+  if (!stream) startMic();
+  $("transcript").replaceChildren();
+  $("errors").replaceChildren();
+  ws = openSocket("/ws/voice");
+  ws.onopen = () => ws.send(JSON.stringify({
+    type: "start", language: $("lang").value, lock_language: true, caller_phone: phone, sample_rate: 16000
+  }));
+  ws.onerror = () => showError("Lost the connection to the voice agent.");
+  ws.onclose = async () => {
+    setLive(false);
+    stopMic();
+    const res = await fetch("/api/v1/sessions", { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status === 401) signOut();
+  };
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "started") {
+      setLive(true);
+      events = openSocket(`/ws/events?call_id=${encodeURIComponent(msg.call_id)}`);
+      events.onmessage = (e) => onEvent(JSON.parse(e.data));
+    }
+    if ((msg.type === "started" || msg.type === "agent_reply") && msg.text_spoken) {
+      addLine("Agent", msg.text_spoken, msg.text_english);
+      play(msg);
+    }
+    if (msg.type === "clear") stopAudio();
+    if (msg.type === "error") showError(msg.detail);
+  };
+};
+
+$("end").onclick = () => ws.send(JSON.stringify({ type: "stop" }));
+
+$("textForm").onsubmit = (e) => {
+  e.preventDefault();
+  const text = $("text").value.trim();
+  if (!text || ws?.readyState !== 1) return;
+  ws.send(JSON.stringify({ type: "text_turn", text }));
+  $("text").value = "";
+};
+
+function flush() {
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const pcm = new Int16Array(total);
+  chunks.reduce((at, c) => (pcm.set(c, at), at + c.length), 0);
+  chunks = [];
+  speaking = false;
+  let bin = "";
+  new Uint8Array(pcm.buffer).forEach((b) => (bin += String.fromCharCode(b)));
+  ws?.readyState === 1 && ws.send(JSON.stringify({ type: "audio_utterance", pcm_b64: btoa(bin) }));
+}
+
+function onAudio(e) {
+  if (ws?.readyState !== 1) return;
+  const input = e.inputBuffer.getChannelData(0);
+  const level = Math.sqrt(input.reduce((n, v) => n + v * v, 0) / input.length);
+  const ratio = ctx.sampleRate / 16000;
+  const pcm = new Int16Array(Math.floor(input.length / ratio));
+  for (let i = 0; i < pcm.length; i++) pcm[i] = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)])) * 32767;
+  const now = performance.now();
+  const headphones = $("headphones").checked;
+  // Through speakers the microphone hears the agent, so do not listen while it talks.
+  if (!headphones && (playing.length || now < quietUntil)) {
+    chunks = [];
+    speaking = false;
+    return;
+  }
+  const loud = level > Math.max(0.015, noise * 3);
+  if (!loud && !speaking) noise = noise * 0.95 + level * 0.05;
+  loudRun = loud ? loudRun + 1 : 0;
+  if (playing.length && loudRun >= 4) {
+    stopAudio();
+    ws.send(JSON.stringify({ type: "barge_in" }));
+  }
+  if (loud && !playing.length) {
+    if (!speaking) ws.send(JSON.stringify({ type: "caller_speaking" }));
+    speaking = true;
+    lastVoice = now;
+  }
+  chunks.push(pcm);
+  if (!speaking) chunks = chunks.slice(-4);
+  else if (now - lastVoice > 900 || chunks.length > 170) flush();
+}
+
+function stopMic() {
+  processor?.disconnect();
+  source?.disconnect();
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = processor = source = null;
+  chunks = [];
+  speaking = false;
+  $("mic").textContent = "Turn microphone on";
+}
+
+async function startMic() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  } catch (err) {
+    return showError(`Microphone unavailable: ${err.message}`);
+  }
+  source = ctx.createMediaStreamSource(stream);
+  processor = ctx.createScriptProcessor(4096, 1, 1);
+  processor.onaudioprocess = onAudio;
+  source.connect(processor);
+  processor.connect(ctx.destination);
+  $("mic").textContent = "Turn microphone off";
+  micStatus();
+}
+
+$("mic").onclick = () => (stream ? stopMic() : startMic());
+
+$("check").onclick = async () => {
+  $("check").disabled = true;
+  try {
+    const res = await fetch("/api/v1/diagnostics", { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status === 401) return signOut();
+    if (!res.ok) throw new Error(`Service check failed (${res.status})`);
+    const { services } = await res.json();
+    $("services").replaceChildren(...Object.entries(services).flatMap(([name, r]) => {
+      const dt = document.createElement("dt");
+      const dd = document.createElement("dd");
+      dt.textContent = name;
+      dd.textContent = r.ok ? `Working, ${r.latency_ms} ms` : r.error;
+      dd.style.color = r.ok ? "#1e7a46" : "#c4261d";
+      return [dt, dd];
+    }));
+  } catch (err) {
+    showError(err.message);
+  } finally {
+    $("check").disabled = false;
+  }
+};
+</script>
+</body>
+</html>

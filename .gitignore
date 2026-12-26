@@ -27,3 +27,7 @@ yarn-error.log*
 # OS / Editor
 .DS_Store
 Thumbs.db
+
+# database dumps contain patient data
+backups/
+release/

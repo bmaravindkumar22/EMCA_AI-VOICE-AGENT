@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import html
-import logging
 from typing import Any
 
 from app.adapters.audio_utils import resample_pcm16
 from app.config import Settings
+from app.errors import ProviderError
 from app.models import VoiceAdaptation
-
-logger = logging.getLogger(__name__)
 
 
 class AWSTranscribePollyAdapter:
@@ -20,7 +18,6 @@ class AWSTranscribePollyAdapter:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._polly_client: Any = None
-        self._access_denied: bool = False
 
     def _get_polly_client(self) -> Any:
         if self._polly_client is None:
@@ -61,9 +58,9 @@ class AWSTranscribePollyAdapter:
         language_code: str = "en-IN",
         sample_rate: int = 8000,
     ) -> bytes:
-        """Call Amazon Polly via boto3 if installed and AWS credentials are configured."""
-        if not self.settings.aws_configured or self._access_denied or not text.strip():
-            return b""
+        """Call Amazon Polly. Raises ProviderError on any failure."""
+        if not self.settings.aws_configured:
+            raise ProviderError("aws_polly", "AWS credentials are not set")
         ssml = self.build_polly_ssml(text, adaptation)
         polly_rate = "16000" if sample_rate >= 16000 else "8000"
         chosen_voice = voice_id or self.select_voice_id(language_code)
@@ -81,12 +78,11 @@ class AWSTranscribePollyAdapter:
             pcm = resp["AudioStream"].read()
             if int(polly_rate) != sample_rate:
                 pcm = resample_pcm16(pcm, int(polly_rate), sample_rate)
-            return pcm
         except Exception as exc:
-            if "AccessDeniedException" in str(exc):
-                self._access_denied = True
-            logger.warning("Amazon Polly TTS failed: %s", exc)
-            return b""
+            raise ProviderError("aws_polly", str(exc)) from exc
+        if not pcm:
+            raise ProviderError("aws_polly", "empty audio")
+        return pcm
 
     async def async_synthesize_ssml_pcm(
         self,

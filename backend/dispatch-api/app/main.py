@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
+from app.auth import AuthMiddleware
 from app.config import Settings
 from app.dependencies import DispatchContainer
-from app.routes import driver, incidents, location, ws
+from app.routes import auth, driver, incidents, location, ws
 from app.services.allocator import AmbulanceAllocator
 from app.services.eta import ETACalculator
 from app.services.geo_token import GeoTokenService
-from app.services.locks import InMemoryLockAndTokenStore, LockAndTokenStore, build_lock_store
-from app.services.repository import DispatchRepository, InMemoryDispatchRepository, build_repository
+from app.services.locks import LockAndTokenStore, build_lock_store
+from app.services.repository import DispatchRepository, build_repository
 from app.services.ws_hub import DispatchWebSocketHub
+
+_HERE = Path(__file__).resolve()
+DRIVER_WEB_DIR = Path(
+    os.getenv("DRIVER_WEB_DIR") or _HERE.parents[min(3, len(_HERE.parents) - 1)] / "frontend" / "driver-web"
+)
 
 
 def create_app(
@@ -28,46 +37,34 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the Core Dispatch & Medical API FastAPI server."""
     resolved_settings = settings or Settings.from_env()
-
-    initial_repo = repo or InMemoryDispatchRepository(seed_demo=resolved_settings.seed_demo_fleet)
-    initial_locks = locks or InMemoryLockAndTokenStore()
-    initial_eta = eta or ETACalculator(resolved_settings)
-    initial_hub = ws_hub or DispatchWebSocketHub()
-    initial_geo = GeoTokenService(resolved_settings, initial_locks)
-    initial_alloc = AmbulanceAllocator(
-        settings=resolved_settings,
-        repo=initial_repo,
-        locks=initial_locks,
-        eta=initial_eta,
-        ws_hub=initial_hub,
+    hub = ws_hub or DispatchWebSocketHub()
+    router_eta = eta or ETACalculator(resolved_settings)
+    allocator = AmbulanceAllocator(
+        settings=resolved_settings, repo=repo, locks=locks, eta=router_eta, ws_hub=hub
     )
-
     container = DispatchContainer(
         settings=resolved_settings,
-        repo=initial_repo,
-        locks=initial_locks,
-        eta=initial_eta,
-        ws_hub=initial_hub,
-        geo_tokens=initial_geo,
-        allocator=initial_alloc,
+        repo=repo,
+        locks=locks,
+        eta=router_eta,
+        ws_hub=hub,
+        geo_tokens=GeoTokenService(resolved_settings, locks),
+        allocator=allocator,
     )
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI):
-        # Connect to PostgreSQL / Redis when configured (keeping safe in-memory fallback)
-        if repo is None and resolved_settings.postgres_configured:
-            container.repo = await build_repository(
-                resolved_settings.database_url, seed_demo=resolved_settings.seed_demo_fleet
-            )
-            container.allocator.repo = container.repo
-        if locks is None and resolved_settings.redis_configured:
-            container.locks = await build_lock_store(resolved_settings.redis_url)
-            container.geo_tokens.store = container.locks
-            container.allocator.locks = container.locks
+        if repo is None or locks is None:
+            resolved_settings.require_runtime()
+        if repo is None:
+            container.repo = allocator.repo = await build_repository(resolved_settings.database_url)
+        if locks is None:
+            connected = await build_lock_store(resolved_settings.redis_url)
+            container.locks = container.geo_tokens.store = allocator.locks = connected
         try:
             yield
         finally:
-            await container.allocator.aclose()
+            await allocator.aclose()
             await container.eta.aclose()
             await container.locks.aclose()
             await container.repo.aclose()
@@ -79,6 +76,7 @@ def create_app(
     )
     fastapi_app.state.container = container
 
+    fastapi_app.add_middleware(AuthMiddleware)
     fastapi_app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -89,6 +87,7 @@ def create_app(
 
     fastapi_app.include_router(incidents.router)
     fastapi_app.include_router(location.router)
+    fastapi_app.include_router(auth.router)
     fastapi_app.include_router(driver.router)
     fastapi_app.include_router(ws.router)
 
@@ -108,6 +107,7 @@ def create_app(
             "incidents": len(active_incidents),
         }
 
+    fastapi_app.mount("/driver", StaticFiles(directory=DRIVER_WEB_DIR, html=True), name="driver-web")
     return fastapi_app
 
 

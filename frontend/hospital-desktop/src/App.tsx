@@ -1,12 +1,65 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   getHospitalWsUrl,
+  getToken,
+  request,
+  signOut,
   reassignAmbulance,
   triggerAllocation,
   updatePrepChecklist
 } from "./api";
+import ambulanceArt from "./assets/ambulance.svg";
 import { FleetMap } from "./components/FleetMap";
-import { Ambulance, DispatchAlert, Hospital, Incident, TranscriptEntry } from "./types";
+import { Ambulance, DispatchAlert, Hospital, Incident, Tracking, TranscriptEntry } from "./types";
+
+const SEVERITY_LABEL: Record<string, string> = {
+  CRITICAL: "Critical",
+  URGENT: "Urgent",
+  MODERATE: "Moderate",
+  UNKNOWN: "Not assessed"
+};
+
+const CALLER_STATE: Record<string, string> = {
+  HIGH_PANIC: "Caller is panicking",
+  URGENT_STRESSED: "Caller is stressed",
+  CALM_FOCUSED: "Caller is calm",
+  SHOCK_SILENT: "Caller has gone quiet"
+};
+
+const CHECKLIST: Array<[string, string]> = [
+  ["bed_assigned", "Bed assigned"],
+  ["trauma_team_notified", "Trauma team told"],
+  ["equipment_ready", "Airway, blood and CT ready"]
+];
+
+const TRIP: Array<[Tracking["stage"], string]> = [
+  ["on_the_way", "On the way"],
+  ["arrived", "At patient"],
+  ["to_hospital", "To hospital"],
+  ["done", "Handed over"]
+];
+
+/** "EN_ROUTE_SCENE" -> "En route scene" */
+function words(value: string | null | undefined): string {
+  if (!value || value === "UNKNOWN") return "Unknown";
+  const text = value.replace(/_/g, " ").toLowerCase();
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function minutes(seconds: number): number {
+  return Math.max(1, Math.round(seconds / 60));
+}
+
+/** "+919840099108" -> "+91 98400 99108" */
+function phone(value: string): string {
+  return value.replace(/^\+91(\d{5})(\d{5})$/, "+91 $1 $2");
+}
+
+function ago(iso: string, now: number): string {
+  const mins = Math.max(0, Math.floor((now - Date.parse(iso)) / 60000));
+  if (mins < 1) return "just now";
+  return mins < 60 ? `${mins} min ago` : `${Math.floor(mins / 60)} h ${mins % 60} min ago`;
+}
 
 const SEVERITY_RANK: Record<string, number> = {
   CRITICAL: 0,
@@ -28,8 +81,8 @@ function playChime(kind: "critical" | "alarm") {
     gain.connect(ctx.destination);
     osc.start();
     osc.stop(ctx.currentTime + 0.36);
-  } catch {
-    // Ignore autoplay restriction before user interaction
+  } catch (err) {
+    console.error("Alert sound failed", err);
   }
 }
 
@@ -44,6 +97,12 @@ export function App() {
   const [alerts, setAlerts] = useState<DispatchAlert[]>([]);
   const [reassignTarget, setReassignTarget] = useState("");
   const [actionMsg, setActionMsg] = useState("");
+  const [now, setNow] = useState(Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
@@ -52,12 +111,15 @@ export function App() {
 
     function connect() {
       if (closed) return;
-      const ws = new WebSocket(getHospitalWsUrl(hospitalId));
+      const ws = new WebSocket(getHospitalWsUrl(hospitalId), ["bearer", getToken()]);
       wsRef.current = ws;
 
       ws.onopen = () => setWsConnected(true);
+      ws.onerror = () => console.error("Dispatch connection error", ws.url);
       ws.onclose = () => {
         setWsConnected(false);
+        // A refused login looks like any other close to the browser, so ask.
+        if (!closed) request("/api/v1/auth/me").catch((err) => console.error(err));
         if (!closed) retryTimer = window.setTimeout(connect, 2000);
       };
 
@@ -198,14 +260,52 @@ export function App() {
     ? ambulances.find((a) => a.id === selectedIncident.assigned_ambulance_id) || null
     : null;
 
+  const [tracking, setTracking] = useState<Tracking | null>(null);
+  const trackedId = selectedIncident?.assigned_ambulance_id ? selectedIncident.id : null;
+  const trackedStatus = selectedIncident?.status;
+
+  useEffect(() => {
+    setTracking(null);
+    if (!trackedId) return;
+    let stale = false;
+    const load = () =>
+      request(`/api/v1/incidents/${trackedId}/tracking`)
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`Tracking failed (${res.status})`);
+          const data = (await res.json()) as Tracking;
+          if (!stale) setTracking(data);
+        })
+        .catch((err) => {
+          console.error(err);
+          if (!stale) setTracking(null); // no numbers rather than old ones
+        });
+    load();
+    const timer = window.setInterval(load, 8000);
+    return () => {
+      stale = true;
+      window.clearInterval(timer);
+    };
+  }, [trackedId, trackedStatus]);
+
   async function handleChecklistToggle(key: string) {
     if (!selectedIncident) return;
     const nextVal = !selectedIncident.prep_checklist?.[key];
     try {
       await updatePrepChecklist(selectedIncident.id, { [key]: nextVal });
-      setActionMsg(`Updated readiness: ${key.replace(/_/g, " ")}`);
+      setActionMsg("Readiness saved");
     } catch (err) {
-      setActionMsg(err instanceof Error ? err.message : "Failed to update prep checklist");
+      console.error(err);
+      setActionMsg(err instanceof Error ? err.message : "Readiness was not saved");
+    }
+  }
+
+  async function handleAutoAllocate(id: string) {
+    try {
+      await triggerAllocation(id);
+      setActionMsg("Looking for the nearest ambulance");
+    } catch (err) {
+      console.error(err);
+      setActionMsg(err instanceof Error ? err.message : "Could not start dispatch");
     }
   }
 
@@ -213,210 +313,206 @@ export function App() {
     if (!selectedIncident || !reassignTarget) return;
     try {
       await reassignAmbulance(selectedIncident.id, reassignTarget);
-      setActionMsg("Manual ambulance assignment sent to driver.");
+      setActionMsg("Ambulance assigned");
     } catch (err) {
-      setActionMsg(err instanceof Error ? err.message : "Reassign failed");
+      console.error(err);
+      setActionMsg(err instanceof Error ? err.message : "Ambulance was not assigned");
     }
   }
+
+  const i = selectedIncident;
+  const vitals: Array<[string, string]> = i
+    ? [
+        ["Conscious", words(i.consciousness_status)],
+        ["Breathing", words(i.breathing_status)],
+        ["Bleeding", words(i.bleeding_status)],
+        ["Patients", String(i.patient_count)]
+      ]
+    : [];
 
   return (
     <div className="shell">
       <header className="topbar">
-        <div>
-          <h1>Hospital Emergency Command Dashboard</h1>
-          <span className="sub">
-            {activeHospital ? `${activeHospital.name} · ER Beds: ${activeHospital.er_beds_available} · ICU: ${activeHospital.icu_beds_available}` : "Connecting to Command Hub..."}
-          </span>
-        </div>
-        <div className="topbar-right">
-          {actionMsg && <span className="toast">{actionMsg}</span>}
-          <span className={`ws-pill ${wsConnected ? "live" : "down"}`}>
-            {wsConnected ? "● WS LIVE" : "○ RECONNECTING"}
-          </span>
-        </div>
+        <h1>
+          {activeHospital ? activeHospital.name : "Emergency dispatch"}
+          <small>Emergency desk</small>
+        </h1>
+        <dl className="stats">
+          <div><dt>Open calls</dt><dd>{incidents.filter((c) => !["HANDED_OVER", "CANCELLED"].includes(c.status)).length}</dd></div>
+          <div><dt>Ambulances free</dt><dd>{ambulances.filter((a) => a.status === "AVAILABLE").length}</dd></div>
+          <div><dt>ER beds</dt><dd>{activeHospital?.er_beds_available ?? "-"}</dd></div>
+          <div><dt>ICU beds</dt><dd>{activeHospital?.icu_beds_available ?? "-"}</dd></div>
+        </dl>
+        <p className="note" role="status">{actionMsg}</p>
+        {!wsConnected && <p className="offline">Not connected. This screen is out of date.</p>}
+        <time>{new Date(now).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false })}</time>
+        <button type="button" className="signout" onClick={signOut}>Sign out</button>
       </header>
 
       {alerts.length > 0 && (
-        <div className="alarm-banner" role="alert">
-          <strong>CRITICAL MANUAL OVERRIDE REQUIRED:</strong> {alerts[0].reason} (Call {alerts[0].call_sid})
+        <div className="alarm" role="alert">
+          <span>
+            <b>Assign an ambulance by hand.</b> {alerts[0].reason}
+          </span>
           <button type="button" onClick={() => setAlerts([])}>Dismiss</button>
         </div>
       )}
 
-      <main className="grid3">
-        {/* LEFT: Live Emergency Queue */}
-        <section className="panel">
-          <div className="panel-head">
-            <h2>Live Emergency Queue ({sortedIncidents.length})</h2>
-          </div>
-          <div className="queue-list">
-            {sortedIncidents.length === 0 && (
-              <div className="empty">Waiting for incoming 108 / Exotel emergency calls...</div>
-            )}
-            {sortedIncidents.map((inc) => (
-              <button
-                key={inc.id}
-                type="button"
-                className={`queue-item ${selectedIncident?.id === inc.id ? "selected" : ""}`}
-                onClick={() => setSelectedId(inc.id)}
-              >
-                <div className="row-between">
-                  <span className={`sev sev-${inc.triage_severity}`}>{inc.triage_severity}</span>
-                  <span className="lang-tag">{inc.detected_language}</span>
-                </div>
-                <div className="caller-line">{inc.caller_phone} · {inc.status}</div>
-                <div className="row-between muted small">
-                  <span className={`emo emo-${inc.emotion_state}`}>{inc.emotion_state}</span>
-                  <span>
-                    {inc.location_status === "RECEIVED" || inc.location_status === "MANUAL"
-                      ? `GPS ±${Math.round(inc.location_accuracy_m || 10)}m`
-                      : "Waiting SMS GPS"}
-                  </span>
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
+      <main>
+        <nav className="queue" aria-label="Emergency calls">
+          <h2>Calls <span>{sortedIncidents.length}</span></h2>
+          {sortedIncidents.length === 0 && <p className="empty">No calls yet. New calls appear here.</p>}
+          {sortedIncidents.map((inc) => (
+            <button
+              key={inc.id}
+              type="button"
+              className={`call sev-${inc.triage_severity}`}
+              aria-current={i?.id === inc.id}
+              onClick={() => setSelectedId(inc.id)}
+            >
+              <b>{SEVERITY_LABEL[inc.triage_severity]}<i>{ago(inc.created_at, now)}</i></b>
+              <span>{phone(inc.caller_phone)}</span>
+              <small>
+                {words(inc.status)}. {inc.lat != null ? "Location received" : "Waiting for location"}
+              </small>
+            </button>
+          ))}
+        </nav>
 
-        {/* CENTER: Live Transcript, Triage Card & ER Readiness */}
-        <section className="panel">
-          {!selectedIncident ? (
-            <div className="empty">Select an active emergency incident to monitor live triage.</div>
+        <article className="case">
+          {!i ? (
+            <div className="standby">
+              <img src={ambulanceArt} alt="" />
+              <h2>No open calls</h2>
+              <p>A new emergency call appears here as soon as it is answered.</p>
+              <ul>
+                {["ALS", "BLS", "ICU"].map((kind) => (
+                  <li key={kind}>
+                    <b>{ambulances.filter((a) => a.ambulance_type === kind && a.status === "AVAILABLE").length}</b>
+                    {kind} ready
+                  </li>
+                ))}
+              </ul>
+            </div>
           ) : (
             <>
-              <div className="panel-head">
-                <h2>Triage & Bilingual Live Transcript</h2>
-                <span className="muted small">Call SID: {selectedIncident.exotel_call_sid}</span>
-              </div>
+              <header className={`case-head sev-${i.triage_severity}`}>
+                <h2>{i.suspected_injuries.length ? i.suspected_injuries.map(words).join(", ") : SEVERITY_LABEL[i.triage_severity]}</h2>
+                <p>
+                  {phone(i.caller_phone)}. {CALLER_STATE[i.emotion_state] ?? "Caller state unknown"}.
+                </p>
+              </header>
 
-              <div className="triage-card">
-                <div className="triage-stats">
-                  <div><span>Patients</span><strong>{selectedIncident.patient_count}</strong></div>
-                  <div><span>Conscious</span><strong>{selectedIncident.consciousness_status || "UNKNOWN"}</strong></div>
-                  <div><span>Breathing</span><strong>{selectedIncident.breathing_status || "UNKNOWN"}</strong></div>
-                  <div><span>Bleeding</span><strong>{selectedIncident.bleeding_status || "UNKNOWN"}</strong></div>
-                </div>
-                {selectedIncident.injury_summary && (
-                  <p className="summary">{selectedIncident.injury_summary}</p>
+              <dl className="vitals">
+                {vitals.map(([label, value]) => (
+                  <div key={label}>
+                    <dt>{label}</dt>
+                    <dd className={["Heavy", "Unconscious", "Not breathing", "Labored"].includes(value) ? "bad" : ""}>{value}</dd>
+                  </div>
+                ))}
+              </dl>
+
+              <section>
+                <h3>Prepare before arrival</h3>
+                {i.hospital_prep_requirements.length > 0 && (
+                  <p className="prep">{i.hospital_prep_requirements.join(", ")}</p>
                 )}
-                <div className="tags">
-                  {selectedIncident.hospital_prep_requirements.map((tag) => (
-                    <span key={tag} className="prep-tag">{tag}</span>
-                  ))}
-                </div>
-              </div>
-
-              <div className="checklist-card">
-                <h3>Pre-Arrival ER Readiness Checklist</h3>
                 <div className="checks">
-                  {[
-                    ["bed_assigned", "Trauma/ER Bed Assigned"],
-                    ["trauma_team_notified", "Trauma Team Notified"],
-                    ["equipment_ready", "Airway / Blood / CT Ready"]
-                  ].map(([key, label]) => (
-                    <label key={key} className="check-item">
+                  {CHECKLIST.map(([key, label]) => (
+                    <label key={key}>
                       <input
                         type="checkbox"
-                        checked={Boolean(selectedIncident.prep_checklist?.[key])}
+                        checked={Boolean(i.prep_checklist?.[key])}
                         onChange={() => handleChecklistToggle(key)}
                       />
-                      <span>{label}</span>
+                      {label}
                     </label>
                   ))}
                 </div>
-              </div>
+              </section>
 
-              <div className="transcript-box">
-                {selectedTranscripts.length === 0 && (
-                  <div className="empty">Awaiting caller speech...</div>
-                )}
+              <section className="talk">
+                <h3>Conversation</h3>
+                {selectedTranscripts.length === 0 && <p className="empty">Nothing said yet.</p>}
                 {selectedTranscripts.map((t, idx) => (
-                  <div key={t.id || idx} className={`tr-line spk-${t.speaker}`}>
-                    <div className="tr-meta">
-                      <strong>{t.speaker}</strong> · {t.emotion_label}
+                  <div key={t.id || idx} className={`line ${t.speaker.toLowerCase()}`}>
+                    <b>{words(t.speaker)}</b>
+                    <div>
+                      <p>{t.text_original}</p>
+                      {t.text_english && t.text_english !== t.text_original && <p className="en">{t.text_english}</p>}
                     </div>
-                    <div className="tr-orig">{t.text_original}</div>
-                    {t.text_english && t.text_english !== t.text_original && (
-                      <div className="tr-en">EN: {t.text_english}</div>
-                    )}
                   </div>
                 ))}
-              </div>
+              </section>
             </>
           )}
-        </section>
+        </article>
 
-        {/* RIGHT: Live GIS Fleet Map & Manual Dispatch Override */}
-        <section className="panel">
-          <div className="panel-head">
-            <h2>Live GIS Fleet & Dispatch</h2>
-            <span className="muted small">
-              {ambulances.filter((a) => a.status === "AVAILABLE").length}/{ambulances.length} Available
-            </span>
-          </div>
+        <aside>
+          <FleetMap hospital={activeHospital} ambulances={ambulances} selectedIncident={i} tracking={tracking} />
 
-          <FleetMap
-            hospital={activeHospital}
-            ambulances={ambulances}
-            selectedIncident={selectedIncident}
-          />
-
-          {selectedIncident && (
-            <div className="dispatch-detail">
-              <div className="row-between">
-                <strong>Assigned Unit:</strong>
-                <span>
-                  {assignedAmb
-                    ? `${assignedAmb.vehicle_number} (${assignedAmb.ambulance_type}) · ${assignedAmb.status}`
-                    : "Pending Allocation"}
-                </span>
-              </div>
-              <div className="row-between muted small">
-                <span>ETA: {selectedIncident.estimated_eta_seconds ? `${Math.max(1, Math.round(selectedIncident.estimated_eta_seconds / 60))} mins` : "—"}</span>
-                <span>{selectedIncident.address_text || "No address locked"}</span>
-              </div>
-
-              <div className="override-row">
-                <select
-                  value={reassignTarget}
-                  onChange={(e) => setReassignTarget(e.target.value)}
-                  aria-label="Select ambulance for manual override"
-                >
-                  <option value="">Select unit for manual override...</option>
+          {i && (
+            <section className="assigned">
+              <h3>
+                {assignedAmb ? assignedAmb.vehicle_number : "No ambulance assigned"}
+                {tracking?.eta_seconds ? <span>{minutes(tracking.eta_seconds)} min</span> : null}
+              </h3>
+              <p>{i.address_text || "Waiting for the caller's location"}</p>
+              {assignedAmb && tracking && (
+                <>
+                  <ol className="trip">
+                    {TRIP.map(([stage, label], index) => (
+                      <li
+                        key={stage}
+                        className={index < TRIP.findIndex(([s]) => s === tracking.stage) ? "done" : stage === tracking.stage ? "now" : ""}
+                      >
+                        {label}
+                      </li>
+                    ))}
+                  </ol>
+                  {tracking.distance_meters != null && (
+                    <p>
+                      {(tracking.distance_meters / 1000).toFixed(1)} km to {tracking.stage === "to_hospital" ? "hospital" : "the patient"}.
+                      {` ${assignedAmb.driver_name}, ${phone(assignedAmb.driver_phone)}`}
+                    </p>
+                  )}
+                </>
+              )}
+              <div className="actions">
+                {i.lat != null && !assignedAmb && (
+                  <button type="button" className="primary" onClick={() => handleAutoAllocate(i.id)}>
+                    Send nearest
+                  </button>
+                )}
+                <select value={reassignTarget} onChange={(e) => setReassignTarget(e.target.value)} aria-label="Ambulance">
+                  <option value="">Choose an ambulance</option>
                   {ambulances.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.vehicle_number} ({a.ambulance_type}) — {a.status}
+                      {a.vehicle_number} {a.ambulance_type}, {words(a.status).toLowerCase()}
                     </option>
                   ))}
                 </select>
-                <button type="button" className="btn-override" onClick={handleManualReassign}>
-                  Assign
-                </button>
-                {selectedIncident.lat != null && !assignedAmb && (
-                  <button
-                    type="button"
-                    className="btn-auto"
-                    onClick={() => triggerAllocation(selectedIncident.id)}
-                  >
-                    Auto-Allocate
-                  </button>
-                )}
+                <button type="button" onClick={handleManualReassign} disabled={!reassignTarget}>Assign</button>
               </div>
-            </div>
+            </section>
           )}
 
-          <div className="fleet-list">
-            {ambulances.map((a) => (
-              <div key={a.id} className="fleet-row">
-                <div>
-                  <strong>{a.vehicle_number}</strong> <span className="muted small">({a.ambulance_type})</span>
-                  <div className="muted small">{a.driver_name} · {a.driver_phone}</div>
-                </div>
-                <span className={`amb-pill st-${a.status}`}>{a.status}</span>
-              </div>
-            ))}
-          </div>
-        </section>
+          <section>
+            <h3>Fleet <span>{ambulances.filter((a) => a.status === "AVAILABLE").length} available</span></h3>
+            <table>
+              <tbody>
+                {ambulances.map((a) => (
+                  <tr key={a.id}>
+                    <th scope="row">{a.vehicle_number}</th>
+                    <td>{a.ambulance_type}</td>
+                    <td>{a.driver_name}</td>
+                    <td><span className={`pill st-${a.status}`}>{words(a.status)}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        </aside>
       </main>
     </div>
   );

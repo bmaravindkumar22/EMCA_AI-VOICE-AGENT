@@ -10,7 +10,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/api": {
-        target: process.env.VITE_DISPATCH_API_URL || "http://127.0.0.1:8081",
+        target: process.env.VOICE_AGENT_URL || "http://127.0.0.1:8080",
         changeOrigin: true
       }
     }

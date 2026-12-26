@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
-import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.triage.language import SUPPORTED
 from app.adapters.aws_bedrock_llm import AWSBedrockNovaAdapter
 from app.adapters.sarvam_stt_tts import SarvamSpeechAdapter
 from app.config import Settings
+from app.errors import ProviderError
 from app.models import AmbulanceAllocation, EmotionAssessment, EmotionState, TriageRecord
 from app.triage.prompts.emergency_prompt import build_emergency_system_prompt
 from app.triage.tools import TriageToolRegistry
+
+logger = logging.getLogger("emca")
 
 
 @dataclass
@@ -29,7 +34,8 @@ class AgentReply:
     pause_sensitivity: str
     tool_calls: list[str] = field(default_factory=list)
     system_prompt_snapshot: str = ""
-    llm_provider: str = "deterministic_clinical"
+    llm_provider: str = "scripted"
+    caller_english: str = ""
 
 
 _TANGLISH_MARKERS = (
@@ -84,6 +90,52 @@ def detect_language(text: str, current_lang: str = "ta-IN") -> str:
     return current_lang
 
 
+def _drop_sentences(
+    spoken: str, english: str, words: tuple[str, ...], english_words: tuple[str, ...]
+) -> tuple[str, str]:
+    """Remove sentences the agent must not say. Prompt rules alone do not reliably stop the model."""
+
+    def strip(text: str, banned: tuple[str, ...]) -> str:
+        sentences = re.findall(r"[^.?!]+[.?!]*", text)
+        kept = [s for s in sentences if not any(w in s.lower() for w in banned)]
+        return "".join(kept).strip() or text
+
+    return strip(spoken, words), strip(english, english_words)
+
+
+_PROMISES = ("சீக்கிரம் வரும்", "உடனே வரும்", "பண்ணிட்டோம்", "அனுப்பிட்டோம்", "அனுப்பிட்டேன்", "have arranged", "have sent", "வந்துடும்", "வந்துடுவாங்க", "வந்துரும்", "வருவாங்க", "வந்துட்டு இருக்க", "கிளம்பிட்ட", "கிளம்புற",
+             "आ रही है", "पहुँच जाएगी", "will arrive", "will come", "coming soon", "on the way", "leave immediately")
+
+
+def _without_false_promises(language: str, spoken: str, english: str) -> tuple[str, str]:
+    """No ambulance is assigned yet, so no sentence may say help is coming. The model says it anyway."""
+    if not any(p in f"{spoken} {english}".lower() for p in _PROMISES):
+        return spoken, english
+    kept = "".join(
+        s for s in re.findall(r"[^.?!]+[.?!]*", spoken) if not any(p in s.lower() for p in _PROMISES)
+    ).strip()
+    truth, truth_english = {
+        "ta": ("இன்னும் ambulance assign ஆகல. லைன்லயே இருங்க.", "No ambulance is assigned yet. Stay on the line."),
+        "hi": ("अभी एम्बुलेंस तय नहीं हुई है। लाइन पर रहिए।", "No ambulance is assigned yet. Stay on the line."),
+    }.get(language[:2], ("No ambulance is assigned yet. Stay on the line.",) * 2)
+    return f"{kept} {truth}".strip(), truth_english
+
+
+_PLACE_PROMPT = (
+    "An emergency caller near Chennai says where they are, often in Tamil and often misheard by speech recognition. "
+    'Read all their lines and answer with JSON only: {"area": "", "landmark": ""}. '
+    "area: the locality or town, in the English spelling printed on maps (correct misheard spellings, "
+    "e.g. மதுரைவாயில் is Maduravoyal). landmark: the most specific named place or structure, in English, "
+    "e.g. 'Anna Nagar Tower Park', 'Maduravoyal bridge', 'Murugan temple'. "
+    "Use an empty string for anything they did not say. Never invent a place."
+)
+
+
+def _without_breathing_checks(spoken: str, english: str) -> tuple[str, str]:
+    """Once breathing is confirmed, stop asking about it."""
+    return _drop_sentences(spoken, english, ("மூச்சு", "நெஞ்சு ஏறி", "सांस", "breathing"), ("breath", "chest moving"))
+
+
 def extract_triage_facts(text: str) -> dict[str, Any]:
     """Extract structured clinical triage slots from Tamil, Tanglish, Hindi, or English speech."""
     lower = text.lower()
@@ -94,7 +146,7 @@ def extract_triage_facts(text: str) -> dict[str, Any]:
     # 1. Consciousness & Breathing
     if any(p in lower for p in ("மூச்சு விடல", "மூச்சு நின்னுடுச்சு", "விடல", "சரியா இல்ல", "moochu vidala", "moochu varala", "not breathing", "stopped breathing", "no breathing", "not breathing normally", "saans nahi", "सांस नहीं")):
         updates["breathing_status"] = "NOT_BREATHING"
-    elif any(p in lower for p in ("மூச்சு திணறுது", "moochu thinaruthu", "hard to breathe", "difficult to breathe", "gasping", "labored")):
+    elif any(p in lower for p in ("மூச்சு திணறுது", "மூச்சுத்திணறல்", "மூச்சுத் திணறல்", "moochu thinaruthu", "hard to breathe", "difficult to breathe", "gasping", "labored")):
         updates["breathing_status"] = "LABORED"
     elif any(p in lower for p in ("மூச்சு விடுறாங்க", "மூச்சு விடுறாரு", "மூச்சு இருக்கு", "மூச்சு சாதாரணமா", "நல்லா விடுறாங்க", "moochu viduranga", "moochu vidrar", "moochu iruku", "moochu irukku", "moochu nalla", "breathing normally", "breathing ok", "is breathing", "yes breathing", "breathing", "breething", "breethiong", "saans le raha", "सांस ले रहा")):
         if "not breathing" not in lower and "no breathing" not in lower:
@@ -116,6 +168,11 @@ def extract_triage_facts(text: str) -> dict[str, Any]:
     if any(p in lower for p in ("no heavy bleeding", "no bleeding", "not bleeding", "ரத்தம் இல்ல", "ரத்தம் வரல", "ratham illa", "ratham illai", "ratham varala", "blood illa", "blood varala", "bleeding illa")):
         updates["bleeding_status"] = "NONE"
     elif any(p in lower for p in ("ரத்தம் கொட்டுது", "ratham kottuthu", "ratham poguthu", "romba ratham", "romba blood", "so much blood", "bleeding heavily", "bleeding a lot", "heavy bleeding", "bahut khoon", "खून बह रहा")):
+        updates["bleeding_status"] = "HEAVY"
+        injuries.append("HEAVY_BLEEDING")
+    elif any(p in lower for p in ("ரத்தம்", "ratham", "blood", "bleeding", "khoon")) and any(
+        p in lower for p in ("அதிக", "ரொம்ப", "நிறைய", "adhigam", "athigam", "romba", "niraya", "a lot", "heavy", "loss")
+    ):
         updates["bleeding_status"] = "HEAVY"
         injuries.append("HEAVY_BLEEDING")
     elif any(p in lower for p in ("ரத்தம்", "ratham", "blood", "bleeding", "khoon")):
@@ -171,15 +228,9 @@ def extract_triage_facts(text: str) -> dict[str, Any]:
     if hazards:
         updates["hazards"] = hazards
 
-    # 5. Landmark fallback
-    landmark_match = re.search(
-        r"(?<![A-Za-z0-9\u0b80-\u0bff])(?:near|opposite|opp|at|pakkathula|பக்கத்துல|அருகில்)\s+([A-Za-z0-9\u0b80-\u0bff\s]{3,40})",
-        text,
-        re.IGNORECASE,
-    )
-    if landmark_match:
-        updates["spoken_landmark"] = landmark_match.group(0).strip()
-
+    counted = re.search(r"(\d{1,3})\s*(?:பேர்|people|persons|patients|injured|per\b|लोग)", lower)
+    if counted and int(counted.group(1)) > 0:
+        updates["patient_count"] = int(counted.group(1))
     return updates
 
 
@@ -197,20 +248,19 @@ class TriageConversationEngine:
         self.tools = tools
         self.sarvam = sarvam_adapter or SarvamSpeechAdapter(settings)
         self.bedrock = bedrock_adapter or AWSBedrockNovaAdapter(settings)
-        self._last_question_slot: dict[str, str] = {}
         self._history: dict[str, list[dict[str, str]]] = {}
 
     def initial_greeting(self, record: TriageRecord) -> AgentReply:
         """Instant <1s greeting upon Exotel/Browser WebSocket call start."""
         lang = record.language
         if lang.startswith("ta"):
-            spoken = "வணக்கம்! இது MECA அவசர மருத்துவ உதவி மையம். உங்களுக்கு எப்படி உதவலாம்?"
-            english = "Hello! This is MECA Emergency Medical Assistance Centre. How can I help you?"
+            spoken = "வணக்கம், MECA அவசர உதவி. சொல்லுங்க, என்ன ஆச்சு?"
+            english = "Hello, MECA emergency help. Tell me, what happened?"
         elif lang.startswith("hi"):
-            spoken = "नमस्ते! यह MECA आपातकालीन चिकित्सा सहायता केंद्र है। मैं आपकी क्या मदद कर सकती हूँ?"
-            english = "Hello! This is MECA Emergency Medical Assistance Centre. How can I help you?"
+            spoken = "नमस्ते, MECA इमरजेंसी हेल्प। बताइए, क्या हुआ?"
+            english = "Hello, MECA emergency help. Tell me, what happened?"
         else:
-            spoken = "Hello! This is MECA Emergency Medical Assistance Centre. How can I help you?"
+            spoken = "Hello, MECA emergency help. Tell me, what happened?"
             english = spoken
 
         prompt_snapshot = build_emergency_system_prompt(lang, record.emotion_state, record)
@@ -225,62 +275,53 @@ class TriageConversationEngine:
             system_prompt_snapshot=prompt_snapshot,
         )
 
-    def _prepare_turn_and_tools(
+    async def _prepare_turn_and_tools(
         self,
         record: TriageRecord,
         caller_text: str,
         assessment: EmotionAssessment,
-    ) -> tuple[list[str], bool]:
-        """Run language detection, deterministic slot extraction, and Priority 3(a) SMS send."""
+    ) -> tuple[list[str], str]:
+        """Language detection, keyword slot extraction, and the location SMS. Returns (tool_calls, sms_error)."""
         call_id = record.exotel_call_sid
         tool_calls: list[str] = []
 
         if not record.lock_language:
-            detected_lang = detect_language(caller_text, record.language)
-            record.language = detected_lang
+            record.language = detect_language(caller_text, record.language)
         record.emotion_state = assessment.state
         record.emotion_score = assessment.combined_distress_score
 
+        # Keyword extraction runs before the LLM so critical facts survive even if the LLM call fails.
         facts = extract_triage_facts(caller_text)
-        last_slot = self._last_question_slot.get(call_id)
-        is_aff = facts.pop("_affirmative", False)
-        is_neg = facts.pop("_negative", False)
-        if is_aff:
-            if last_slot == "consciousness":
-                facts.setdefault("consciousness_status", "CONSCIOUS")
-            elif last_slot == "breathing":
-                facts.setdefault("breathing_status", "BREATHING")
-            elif last_slot == "consciousness_breathing":
-                facts.setdefault("consciousness_status", "CONSCIOUS")
-                facts.setdefault("breathing_status", "BREATHING")
-        elif is_neg:
-            if last_slot == "consciousness":
-                facts.setdefault("consciousness_status", "UNCONSCIOUS")
-            elif last_slot == "breathing":
-                facts.setdefault("breathing_status", "NOT_BREATHING")
-            elif last_slot == "consciousness_breathing":
-                facts.setdefault("consciousness_status", "UNCONSCIOUS")
-                facts.setdefault("breathing_status", "NOT_BREATHING")
-
+        facts.pop("_affirmative", None)
+        facts.pop("_negative", None)
         if facts:
             self.tools.upsert_triage_record(call_id, facts)
             tool_calls.append(f"upsert_triage_record({list(facts.keys())})")
 
-        sms_just_sent = False
-        if not record.sms_sent:
-            sms_res = self.tools.send_location_sms(call_id, record.caller_phone, record.language)
-            if not sms_res.get("already_sent"):
-                sms_just_sent = True
-                tool_calls.append(f"send_location_sms({sms_res['location_url']})")
+        sms_error = ""
+        if not record.sms_disabled and not record.sms_sent and record.sms_failures < 2:
+            try:
+                url = await self.tools.send_location_sms(call_id, record.caller_phone)
+                tool_calls.append(f"send_location_sms({url})")
+            except ProviderError as exc:
+                record.sms_failures += 1
+                sms_error = str(exc)
 
-        return tool_calls, sms_just_sent
+        return tool_calls, sms_error
 
-    def _record_history_turn(self, call_id: str, user_text: str, assistant_text: str) -> None:
+    def _record_history_turn(
+        self, call_id: str, user_text: str, assistant_text: str, english: str = "", caller_english: str = ""
+    ) -> None:
         hist = self._history.setdefault(call_id, [])
         if user_text.strip():
             hist.append({"role": "user", "content": user_text.strip()})
         if assistant_text.strip():
-            hist.append({"role": "assistant", "content": assistant_text.strip()})
+            # Kept in the reply format the model is asked for.
+            hist.append({"role": "assistant", "content": json.dumps(
+                {"spoken": assistant_text.strip(), "english": english, "caller_english": caller_english,
+                 "triage_updates": {}},
+                ensure_ascii=False,
+            )})
         if len(hist) > 12:
             del hist[:-12]
 
@@ -293,7 +334,7 @@ class TriageConversationEngine:
         if not isinstance(raw_updates, dict):
             return
         allowed: dict[str, Any] = {}
-        for key in ("consciousness_status", "breathing_status", "bleeding_status", "patient_count", "spoken_landmark"):
+        for key in ("consciousness_status", "breathing_status", "bleeding_status", "patient_count"):
             val = raw_updates.get(key)
             if val not in (None, "", "UNKNOWN"):
                 allowed[key] = val
@@ -305,120 +346,107 @@ class TriageConversationEngine:
             self.tools.upsert_triage_record(call_id, allowed)
             tool_calls.append(f"upsert_triage_record({list(allowed.keys())})")
 
-    def handle_caller_turn(
-        self,
-        record: TriageRecord,
-        caller_text: str,
-        assessment: EmotionAssessment,
-    ) -> AgentReply:
-        """Process caller utterance synchronously, execute tools, and craft emotion-adapted spoken response."""
-        call_id = record.exotel_call_sid
-        tool_calls, sms_just_sent = self._prepare_turn_and_tools(record, caller_text, assessment)
-
-        if self.settings.enable_live_llm and self.settings.sarvam_configured and caller_text.strip():
-            llm_reply = self._try_sarvam_llm(record, caller_text, assessment)
-            if llm_reply is not None:
-                self._record_history_turn(call_id, caller_text, llm_reply)
-                return AgentReply(
-                    text_spoken=llm_reply,
-                    text_english=llm_reply,
-                    language=record.language,
-                    emotion_state=assessment.state,
-                    pace=assessment.adaptation.pace,
-                    tone=assessment.adaptation.tone,
-                    pause_sensitivity=assessment.adaptation.pause_sensitivity,
-                    tool_calls=tool_calls,
-                    system_prompt_snapshot=build_emergency_system_prompt(record.language, assessment.state, record),
-                    llm_provider="sarvam_llm",
-                )
-
-        spoken, english, asked_slot = self._compose_clinical_reply(
-            record=record,
-            caller_text=caller_text,
-            assessment=assessment,
-            sms_just_sent=sms_just_sent,
-        )
-        if asked_slot:
-            self._last_question_slot[call_id] = asked_slot
-        self._record_history_turn(call_id, caller_text, spoken)
-
-        prompt_snapshot = build_emergency_system_prompt(record.language, assessment.state, record)
-        return AgentReply(
-            text_spoken=spoken,
-            text_english=english,
-            language=record.language,
-            emotion_state=assessment.state,
-            pace=assessment.adaptation.pace,
-            tone=assessment.adaptation.tone,
-            pause_sensitivity=assessment.adaptation.pause_sensitivity,
-            tool_calls=tool_calls,
-            system_prompt_snapshot=prompt_snapshot,
-        )
+    async def _extract_place(self, record: TriageRecord, caller_text: str) -> None:
+        """A request of its own: asked as part of the reply, the model usually leaves the place out."""
+        said = [m["content"] for m in self._history.get(record.exotel_call_sid, []) if m["role"] == "user"]
+        messages = [{"role": "user", "content": "\n".join([*said, caller_text])}]
+        try:
+            raw = await self.sarvam.async_chat_completion(
+                [{"role": "system", "content": _PLACE_PROMPT}, *messages], json_mode=True
+            )
+        except ProviderError as exc:
+            logger.error("Call %s: could not read the place: %s", record.exotel_call_sid, exc)
+            return
+        found = self.bedrock.parse_structured_reply(raw) or {}
+        updates = {
+            key: str(found.get(source) or "").strip()
+            for key, source in (("area_name", "area"), ("spoken_landmark", "landmark"))
+        }
+        self.tools.upsert_triage_record(record.exotel_call_sid, updates)
 
     async def async_handle_caller_turn(
         self,
         record: TriageRecord,
         caller_text: str,
         assessment: EmotionAssessment,
-    ) -> AgentReply:
-        """Async turn handler routing Phase 1 (Sarvam) & Phase 2 (AWS Bedrock Nova) with deterministic fallback."""
+    ) -> tuple[AgentReply, str]:
+        """One caller turn answered by the live LLM. Raises ProviderError if the LLM fails."""
         call_id = record.exotel_call_sid
-        tool_calls, sms_just_sent = self._prepare_turn_and_tools(record, caller_text, assessment)
+        tool_calls, sms_error = await self._prepare_turn_and_tools(record, caller_text, assessment)
 
-        in_cardiac_stroke_triage = record.is_medical_cardiac_or_stroke() and (
-            record.consciousness_status == "UNKNOWN"
-            or record.breathing_status == "UNKNOWN"
-            or record.location_status == "PENDING"
+        system_prompt = build_emergency_system_prompt(record.language, assessment.state, record)
+        system_prompt += (
+            "\n\nRESPONSE FORMAT (strict JSON only, no markdown):\n"
+            '{"spoken": "<what you say next, in the caller language and native script>", '
+            '"english": "<English translation of spoken>", '
+            '"caller_english": "<English translation of what the caller just said>", '
+            '"triage_updates": {"consciousness_status": "CONSCIOUS|UNCONSCIOUS|UNKNOWN", '
+            '"breathing_status": "BREATHING|NOT_BREATHING|LABORED|UNKNOWN", '
+            '"bleeding_status": "NONE|MODERATE|HEAVY|UNKNOWN", '
+            '"patient_count": null}}'
         )
-        if (
-            self.settings.enable_live_llm
-            and caller_text.strip()
-            and assessment.state != EmotionState.SHOCK_SILENT
-            and not in_cardiac_stroke_triage
-        ):
-            llm_result = await self._async_try_live_llm(record, caller_text, assessment, sms_just_sent)
-            if llm_result is not None:
-                spoken, english, provider, triage_updates = llm_result
-                self._apply_llm_triage_updates(call_id, triage_updates, tool_calls)
-                if not self._reply_repeats_confirmed_slot(spoken, record) and not self._is_duplicate_of_last_agent_turn(
-                    spoken, call_id
-                ):
-                    self._record_history_turn(call_id, caller_text, spoken)
-                    return AgentReply(
-                        text_spoken=spoken,
-                        text_english=english,
-                        language=record.language,
-                        emotion_state=assessment.state,
-                        pace=assessment.adaptation.pace,
-                        tone=assessment.adaptation.tone,
-                        pause_sensitivity=assessment.adaptation.pause_sensitivity,
-                        tool_calls=tool_calls,
-                        system_prompt_snapshot=build_emergency_system_prompt(record.language, assessment.state, record),
-                        llm_provider=provider,
-                    )
-
-        spoken, english, asked_slot = self._compose_clinical_reply(
-            record=record,
-            caller_text=caller_text,
-            assessment=assessment,
-            sms_just_sent=sms_just_sent,
+        system_prompt += (
+            f"\n\"spoken\" must be in {SUPPORTED.get(record.language, 'Tamil')} only, even if earlier turns were "
+            "in another language. If they just asked for that language, say in a few words that you will use it."
         )
-        if asked_slot:
-            self._last_question_slot[call_id] = asked_slot
-        self._record_history_turn(call_id, caller_text, spoken)
+        if any(t.startswith("send_location_sms") for t in tool_calls):
+            system_prompt += "\nThe location SMS was just sent; briefly ask the caller to open the link."
 
-        prompt_snapshot = build_emergency_system_prompt(record.language, assessment.state, record)
-        return AgentReply(
+        needs_place = (
+            (record.sms_disabled or record.sms_failures > 0)
+            and record.location_status == "PENDING"
+            and bool(caller_text.strip())
+        )
+        # Alongside the reply, so it adds no waiting time.
+        place_task = asyncio.create_task(self._extract_place(record, caller_text.strip())) if needs_place else None
+
+        user_text = caller_text.strip() or "(The caller is silent. In one short line say you are still here. Do not repeat your last question.)"
+        messages = self._history.get(call_id, []) + [{"role": "user", "content": user_text}]
+
+        provider = f"sarvam:{self.settings.sarvam_llm_model}"
+        # The model occasionally returns an empty object; ask the same model once more before failing.
+        for _ in range(2):
+            raw = await self.sarvam.async_chat_completion(
+                [{"role": "system", "content": system_prompt}, *messages], json_mode=True
+            )
+            parsed = self.bedrock.parse_structured_reply(raw)
+            spoken = str((parsed or {}).get("spoken") or "").strip()
+            if spoken:
+                break
+        if not spoken:
+            raise ProviderError(provider, f"reply was not the required JSON: {raw[:200]!r}")
+        if place_task is not None:
+            await place_task
+        self._apply_llm_triage_updates(call_id, parsed.get("triage_updates"), tool_calls)
+        if record.breathing_status == "BREATHING":
+            spoken, parsed["english"] = _without_breathing_checks(spoken, str(parsed.get("english") or ""))
+        if record.closing:  # goodbye only, no more questions to keep them on the line
+            spoken, parsed["english"] = _drop_sentences(spoken, str(parsed.get("english") or ""), ("?",), ("?",))
+        if not record.assigned_ambulance:
+            spoken, parsed["english"] = _without_false_promises(record.language, spoken, str(parsed.get("english") or ""))
+        if record.sms_disabled:
+            spoken, parsed["english"] = _drop_sentences(
+                spoken, str(parsed.get("english") or ""), ("sms", "link", "லிங்க்", "लिंक"), ("sms", "link")
+            )
+        self._record_history_turn(
+            call_id, user_text, spoken,
+            str(parsed.get("english") or "").strip(), str(parsed.get("caller_english") or "").strip(),
+        )
+
+        reply = AgentReply(
             text_spoken=spoken,
-            text_english=english,
+            text_english=str(parsed.get("english") or "").strip(),
+            caller_english=str(parsed.get("caller_english") or "").strip(),
             language=record.language,
             emotion_state=assessment.state,
             pace=assessment.adaptation.pace,
             tone=assessment.adaptation.tone,
             pause_sensitivity=assessment.adaptation.pause_sensitivity,
             tool_calls=tool_calls,
-            system_prompt_snapshot=prompt_snapshot,
+            system_prompt_snapshot=system_prompt,
+            llm_provider=provider,
         )
+        return reply, sms_error
 
     def format_dispatch_assigned_reply(
         self,
@@ -430,57 +458,38 @@ class TriageConversationEngine:
     ) -> AgentReply:
         """Build localized spoken confirmation once an ambulance unit is assigned."""
         lang = record.language
-        addr = address_text or record.address_text or "your location"
-        if include_location_lock:
-            if lang.startswith("ta"):
-                spoken = (
-                    f"நன்றி. உங்க லொகேஷன் ({addr}) கிடைச்சிடுச்சு. "
-                    f"தயவுசெய்து பதற்றப்படாம நோயாளி பக்கத்துல இருங்க. ஆம்புலன்ஸ் {allocation.vehicle_number} {allocation.eta_minutes} நிமிஷத்துல வந்துடும்."
-                )
-                english = (
-                    f"Thank you. We have received your location ({addr}). Please don't worry. "
-                    f"Stay calm and remain with the patient. Ambulance {allocation.vehicle_number} ({allocation.ambulance_type}) arrives in {allocation.eta_minutes} mins."
-                )
-            elif lang.startswith("hi"):
-                spoken = (
-                    f"धन्यवाद, हमें आपकी लोकेशन ({addr}) मिल गई है। घबराएँ नहीं, मरीज़ के पास रहें। "
-                    f"एम्बुलेंस {allocation.vehicle_number} {allocation.eta_minutes} मिनट में पहुँच जाएगी।"
-                )
-                english = (
-                    f"Thank you. We have received your location ({addr}). Please don't worry. "
-                    f"Stay calm and remain with the patient. Ambulance {allocation.vehicle_number} arrives in {allocation.eta_minutes} mins."
-                )
-            else:
-                spoken = (
-                    "Thank you. We have received your location. Please don't worry. "
-                    f"Stay calm and remain with the patient. We have dispatched ambulance {allocation.vehicle_number}, arriving in {allocation.eta_minutes} minutes."
-                )
-                english = spoken
+        minutes = allocation.eta_minutes
+        # "TN-01-EM-1081" is read out as letters and digits, in its groups.
+        number = ", ".join(" ".join(part) for part in allocation.vehicle_number.split("-"))
+        driver = allocation.driver_name
+        if lang.startswith("ta"):
+            spoken = (f"கவலைப்படாதீங்க, ambulance கிளம்பிடுச்சு. வண்டி நம்பர் {number}. Driver {driver}, "
+                      f"சுமார் {minutes} நிமிஷத்துல வந்துடுவாங்க. அவங்க கூடவே இருங்க.")
+        elif lang.startswith("hi"):
+            spoken = (f"घबराइए मत, एम्बुलेंस निकल चुकी है। गाड़ी नंबर {number}। ड्राइवर {driver}, "
+                      f"करीब {minutes} मिनट में पहुँच जाएँगे। आप उनके पास ही रहिए।")
         else:
-            if lang.startswith("ta"):
-                spoken = (
-                    f"ஆம்புலன்ஸ் {allocation.vehicle_number} கிளம்பிடுச்சு, "
-                    f"சுமார் {allocation.eta_minutes} நிமிஷத்துல வந்துடும். தயவுசெய்து நோயாளி பக்கத்துல இருங்க."
-                )
-                english = (
-                    f"Ambulance {allocation.vehicle_number} ({allocation.ambulance_type}) is dispatched, "
-                    f"arriving in {allocation.eta_minutes} minutes. Please stay calm and remain with the patient."
-                )
-            elif lang.startswith("hi"):
-                spoken = (
-                    f"एम्बुलेंस {allocation.vehicle_number} निकल चुकी है, "
-                    f"लगभग {allocation.eta_minutes} मिनट में पहुँच जाएगी। कृपया मरीज़ के पास रहें।"
-                )
-                english = (
-                    f"Ambulance {allocation.vehicle_number} ({allocation.ambulance_type}) is dispatched, "
-                    f"arriving in {allocation.eta_minutes} minutes. Please remain with the patient."
-                )
-            else:
-                spoken = (
-                    "Please don't worry. Stay calm and remain with the patient. "
-                    f"Ambulance {allocation.vehicle_number} has been dispatched and will arrive in {allocation.eta_minutes} minutes."
-                )
-                english = spoken
+            spoken = (f"Don't worry, the ambulance is on its way. Vehicle number {number}. The driver is {driver}, "
+                      f"about {minutes} minutes away. Stay right beside them.")
+        english = (f"Don't worry, the ambulance has left. Vehicle {allocation.vehicle_number}, driver {driver}, "
+                   f"about {minutes} minutes. Stay with them.")
+        if record.closing:
+            many = (record.patient_count or 0) >= 3
+            goodbye, goodbye_english = {
+                "ta": ((" 108-க்கும் ஒரு தடவ call பண்ணுங்க." if many else "")
+                       + " மூச்சு நின்னாலோ நிலைமை மோசமானாலோ உடனே திரும்ப call பண்ணுங்க. நான் call-அ வைக்கிறேன், தைரியமா இருங்க.",
+                       ""),
+                "hi": ((" 108 पर भी एक बार कॉल कीजिए।" if many else "")
+                       + " साँस रुके या हालत बिगड़े तो तुरंत दोबारा कॉल कीजिए। अब मैं कॉल रखती हूँ, हिम्मत रखिए।", ""),
+            }.get(lang[:2], ((" Please ring 108 as well." if many else "")
+                             + " If the breathing stops or things get worse, call again at once. I'm ending the call now.", ""))
+            spoken += goodbye
+            english += ((" Ring 108 too." if many else "")
+                        + " If breathing stops or it gets worse, call again. I'm ending the call now.")
+        if include_location_lock:
+            opening = {"ta": "உங்க location கிடைச்சிடுச்சு. ", "hi": "आपकी लोकेशन मिल गई। "}.get(lang[:2], "I've got your location. ")
+            spoken = opening + spoken
+            english = "I've got your location. " + english
 
         adaptation = self._get_adaptation(record.emotion_state)
         return AgentReply(
@@ -503,28 +512,13 @@ class TriageConversationEngine:
         """Immediate spoken acknowledgement while dispatch-api allocates & awaits driver acceptance."""
         lang = record.language
         if lang.startswith("ta"):
-            spoken = (
-                "நன்றி. உங்க லொகேஷன் கிடைச்சிடுச்சு. தயவுசெய்து பதற்றப்படாம நோயாளி பக்கத்துல இருங்க. "
-                "உடனடியா அவசர மருத்துவ உதவியை ஏற்பாடு பண்றோம்."
-            )
-            english = (
-                "Thank you. We have received your location. Please don't worry. "
-                "Stay calm and remain with the patient. We are arranging emergency medical assistance for you."
-            )
+            spoken = "உங்க location வந்துடுச்சுங்க. இப்போ ambulance ஏற்பாடு பண்றேன், அவங்க பக்கத்துலயே இருங்க."
+            english = "Your location has come through. I'm arranging an ambulance now, stay right beside them."
         elif lang.startswith("hi"):
-            spoken = (
-                "धन्यवाद, हमें आपकी लोकेशन मिल गई है। कृपया घबराएँ नहीं और मरीज़ के पास रहें। "
-                "हम तुरंत आपातकालीन चिकित्सा सहायता भेज रहे हैं।"
-            )
-            english = (
-                "Thank you. We have received your location. Please don't worry. "
-                "Stay calm and remain with the patient. We are arranging emergency medical assistance for you."
-            )
+            spoken = "आपकी लोकेशन मिल गई। अभी एम्बुलेंस का इंतज़ाम कर रही हूँ, आप उनके पास ही रहिए।"
+            english = "Your location has come through. I'm arranging an ambulance now, stay right beside them."
         else:
-            spoken = (
-                "Thank you. We have received your location. Please don't worry. "
-                "Stay calm and remain with the patient. We are arranging emergency medical assistance for you."
-            )
+            spoken = "Your location has come through. I'm arranging an ambulance now, so stay right beside them."
             english = spoken
 
         adaptation = self._get_adaptation(record.emotion_state)
@@ -540,32 +534,38 @@ class TriageConversationEngine:
             system_prompt_snapshot=build_emergency_system_prompt(lang, record.emotion_state, record),
         )
 
-    def format_stt_retry_reply(
-        self,
-        record: TriageRecord,
-        assessment: EmotionAssessment,
-    ) -> AgentReply:
-        """Gentle retry prompt when STT fails or times out so triage does not repeat old slots."""
+    def format_to_desk_reply(self, record: TriageRecord) -> AgentReply:
         lang = record.language
-        if lang.startswith("ta"):
-            spoken = "மன்னிக்கவும், உங்க குரல் சரியா கேட்கல. தயவுசெய்து மறுபடியும் சொல்லுங்க."
-            english = "Sorry, I couldn't hear you clearly. Please say that again."
-        elif lang.startswith("hi"):
-            spoken = "माफ़ कीजिए, आपकी आवाज़ साफ़ नहीं आई। कृपया दोबारा बोलिए।"
-            english = "Sorry, I couldn't hear you clearly. Please say that again."
-        else:
-            spoken = "Sorry, I didn't catch that clearly. Could you please repeat?"
-            english = spoken
+        english = ("I couldn't get your place. I'm connecting you to our desk, stay on the line. "
+                   "If it cuts, call 108 at once.")
+        spoken = {
+            "ta": "இடத்தை என்னால சரியா எடுக்க முடியல. எங்க desk-ல இருக்கிறவங்க கிட்ட connect பண்றேன், "
+                  "லைன்ல இருங்க. Cut ஆச்சுன்னா உடனே 108-க்கு call பண்ணுங்க.",
+            "hi": "मैं आपकी जगह ठीक से नहीं समझ पाई। आपको हमारे डेस्क से जोड़ रही हूँ, लाइन पर रहिए। "
+                  "कॉल कटे तो तुरंत 108 पर कॉल कीजिए।",
+        }.get(lang[:2], english)
+        adaptation = self._get_adaptation(record.emotion_state)
         return AgentReply(
-            text_spoken=spoken,
-            text_english=english,
-            language=lang,
-            emotion_state=assessment.state,
-            pace=assessment.adaptation.pace,
-            tone=assessment.adaptation.tone,
-            pause_sensitivity=assessment.adaptation.pause_sensitivity,
-            llm_provider="stt_retry_fallback",
-            system_prompt_snapshot=build_emergency_system_prompt(lang, assessment.state, record),
+            text_spoken=spoken, text_english=english, language=lang, emotion_state=record.emotion_state,
+            pace=adaptation.pace, tone=adaptation.tone, pause_sensitivity=adaptation.pause_sensitivity,
+            tool_calls=["hand_over_to_desk"],
+            system_prompt_snapshot=build_emergency_system_prompt(lang, record.emotion_state, record),
+        )
+
+    def format_place_found_reply(self, record: TriageRecord, place: str) -> AgentReply:
+        """Read the matched place back, so a wrong match can be heard."""
+        lang = record.language
+        english = f"I found {place}. I am getting an ambulance for you now, stay on the line."
+        if lang.startswith("ta"):
+            spoken = f"{place}, map-ல கிடைச்சிடுச்சு. இப்போவே ambulance ஏற்பாடு பண்றேன், லைன்லயே இருங்க."
+        elif lang.startswith("hi"):
+            spoken = f"{place} नक्शे पर मिल गया। अभी एम्बुलेंस का इंतज़ाम कर रही हूँ, लाइन पर रहिए।"
+        else:
+            spoken = english
+        adaptation = self._get_adaptation(record.emotion_state)
+        return AgentReply(
+            text_spoken=spoken, text_english=english, language=lang, emotion_state=record.emotion_state,
+            pace=adaptation.pace, tone=adaptation.tone, pause_sensitivity=adaptation.pause_sensitivity,
         )
 
     def handle_location_received(
@@ -575,770 +575,17 @@ class TriageConversationEngine:
         lng: float,
         accuracy_m: float,
         address_text: str,
-        allocate_locally: bool = True,
     ) -> AgentReply:
-        """Priority 4: Immediately allocate nearest ambulance on location_received and announce ETA."""
+        """Record the caller's position and acknowledge it. dispatch-api allocates the ambulance."""
         record.location_status = "RECEIVED"
         record.latitude = lat
         record.longitude = lng
         record.location_accuracy_m = accuracy_m
         record.address_text = address_text
-
-        if not allocate_locally:
-            record.status = "DISPATCHING"
-            return self.format_location_pending_dispatch_reply(record, address_text)
-
-        allocation = self.tools.allocate_nearest_ambulance(
-            call_id=record.exotel_call_sid,
-            lat=lat,
-            lng=lng,
-            severity=record.triage_severity,
-        )
-        return self.format_dispatch_assigned_reply(
-            record,
-            allocation,
-            include_location_lock=True,
-            address_text=address_text,
-        )
+        record.status = "DISPATCHING"
+        return self.format_location_pending_dispatch_reply(record, address_text)
 
     @staticmethod
     def _get_adaptation(state: EmotionState):
         from app.models import EMOTION_ADAPTATIONS
         return EMOTION_ADAPTATIONS[state]
-
-    def _compose_clinical_reply(
-        self,
-        record: TriageRecord,
-        caller_text: str,
-        assessment: EmotionAssessment,
-        sms_just_sent: bool,
-    ) -> tuple[str, str, str | None]:
-        """Compose <= 2 short sentences matching Section 5.2 & 5.3 rules."""
-        state = assessment.state
-        lang = record.language
-        lower = caller_text.lower()
-
-        # Check if caller asked for first-aid or reported severe bleeding / head trauma
-        asked_first_aid = any(w in lower for w in ("what should i do", "first aid", "என்ன பண்ண", "enna pannanum", "kya karu"))
-        if asked_first_aid or ("not_breathing" in assessment.lexical.medical_flags and record.assigned_ambulance is not None):
-            if record.bleeding_status in {"HEAVY", "MODERATE"} or "bleed" in lower or "ரத்தம்" in lower:
-                if lang.startswith("ta"):
-                    return (
-                        "சுத்தமான துணியால் காயத்தை அழுத்திப் பிடிங்க. ஆம்புலன்ஸ் வரும் வரை நோயாளியை நகர்த்தாதீங்க.",
-                        "Press a clean cloth firmly on the bleeding wound. Do not move the patient until the ambulance arrives.",
-                        None,
-                    )
-                return (
-                    "Press a clean cloth firmly on the bleeding wound. Keep the patient still until the ambulance arrives.",
-                    "Press a clean cloth firmly on the bleeding wound. Keep the patient still until the ambulance arrives.",
-                    None,
-                )
-            if "HEAD_TRAUMA" in record.suspected_injuries:
-                if lang.startswith("ta"):
-                    return (
-                        "தலை அல்லது கழுத்தை தயவுசெய்து அசைக்காதீங்க. ஆம்புலன்ஸ் உடனே வந்துகொண்டிருக்கு.",
-                        "Please do not move their head or neck. The ambulance is on the way.",
-                        None,
-                    )
-                return (
-                    "Do not move the patient's head or neck. Keep them still while the ambulance arrives.",
-                    "Do not move the patient's head or neck. Keep them still while the ambulance arrives.",
-                    None,
-                )
-
-        # SHOCK_SILENT (Section 5.2 exact gentle check-in)
-        if state == EmotionState.SHOCK_SILENT:
-            if lang.startswith("ta"):
-                return (
-                    "நான் இங்க தான் இருக்கேன், உங்களால பேச முடியலைன்னா பரவால்ல. SMS லிங்கை மட்டும் அழுத்துங்க.",
-                    "I am right here; it is okay if you cannot speak. Just tap the SMS location link.",
-                    "sms_location",
-                )
-            if lang.startswith("hi"):
-                return (
-                    "मैं यहीं हूँ, आप बोल न पाएँ तो कोई बात नहीं। बस SMS लिंक दबा दीजिए।",
-                    "I am right here; it is okay if you cannot speak. Just tap the SMS link.",
-                    "sms_location",
-                )
-            return (
-                "I am right here, it is okay if you cannot speak. Just tap the SMS link on your phone.",
-                "I am right here, it is okay if you cannot speak. Just tap the SMS link on your phone.",
-                "sms_location",
-            )
-
-        # Dedicated MECA Heart Attack / Stroke clinical protocol (no age, no victim count, no chest pain repeat)
-        if record.is_medical_cardiac_or_stroke():
-            if record.consciousness_status == "UNCONSCIOUS" or record.breathing_status == "NOT_BREATHING":
-                if record.breathing_status == "UNKNOWN":
-                    if lang.startswith("ta"):
-                        return (
-                            "உடனடி அவசர உதவியை இப்பவே ஏற்பாடு பண்றோம். SMS லிங்கை ஓபன் பண்ணி Location கொடுங்க; நோயாளி மூச்சு சாதாரணமா விடுறாங்களா?",
-                            "We are prioritizing immediate emergency assistance right now. Please open the SMS link for location; is the patient breathing normally?",
-                            "breathing",
-                        )
-                    if lang.startswith("hi"):
-                        return (
-                            "हम तुरंत आपातकालीन सहायता भेज रहे हैं। कृपया SMS लिंक खोलकर लोकेशन दें; क्या मरीज़ सामान्य रूप से सांस ले रहा है?",
-                            "We are prioritizing immediate emergency assistance right now. Please open the SMS link for location; is the patient breathing normally?",
-                            "breathing",
-                        )
-                    return (
-                        "We are prioritizing immediate emergency assistance right now. Please open the SMS link to allow location; is the patient breathing normally?",
-                        "We are prioritizing immediate emergency assistance right now. Please open the SMS link to allow location; is the patient breathing normally?",
-                        "breathing",
-                    )
-                if record.location_status == "PENDING":
-                    if lang.startswith("ta"):
-                        return (
-                            "உடனடி அவசர உதவியை இப்பவே ஏற்பாடு பண்றோம். உங்க மொபைலுக்கு SMS அனுப்பிருக்கோம்; தயவுசெய்து லிங்கை ஓபன் பண்ணி Location-க்கு அனுமதி கொடுங்க.",
-                            "We are prioritizing immediate emergency assistance right now. We have sent an SMS to your mobile phone. Please open the link and allow location access.",
-                            "sms_location",
-                        )
-                    if lang.startswith("hi"):
-                        return (
-                            "हम तुरंत आपातकालीन सहायता भेज रहे हैं। हमने आपके मोबाइल पर SMS भेजा है। कृपया लिंक खोलें और लोकेशन की अनुमति दें।",
-                            "We are prioritizing immediate emergency assistance right now. We have sent an SMS to your mobile phone. Please open the link and allow location access.",
-                            "sms_location",
-                        )
-                    return (
-                        "We are prioritizing immediate emergency assistance right now. We have sent an SMS to your mobile phone. Please open the link and allow location access.",
-                        "We are prioritizing immediate emergency assistance right now. We have sent an SMS to your mobile phone. Please open the link and allow location access.",
-                        "sms_location",
-                    )
-
-            if record.consciousness_status == "UNKNOWN":
-                if lang.startswith("ta"):
-                    return (
-                        "சரிங்க, புரிஞ்சது. நோயாளி சுயநினைவோடு பதில் சொல்லுறாங்களா?",
-                        "Okay, I understand. Is the patient conscious and responding?",
-                        "consciousness",
-                    )
-                if lang.startswith("hi"):
-                    return (
-                        "ठीक है, मैं समझ गया। क्या मरीज़ होश में है और जवाब दे रहा है?",
-                        "Okay, I understand. Is the patient conscious and responding?",
-                        "consciousness",
-                    )
-                return (
-                    "Okay, I understand. Is the patient conscious and responding?",
-                    "Okay, I understand. Is the patient conscious and responding?",
-                    "consciousness",
-                )
-
-            if record.breathing_status == "UNKNOWN":
-                if lang.startswith("ta"):
-                    return (
-                        "நோயாளி மூச்சு சாதாரணமா விடுறாங்களா?",
-                        "Is the patient breathing normally?",
-                        "breathing",
-                    )
-                if lang.startswith("hi"):
-                    return (
-                        "क्या मरीज़ सामान्य रूप से सांस ले रहा है?",
-                        "Is the patient breathing normally?",
-                        "breathing",
-                    )
-                return (
-                    "Is the patient breathing normally?",
-                    "Is the patient breathing normally?",
-                    "breathing",
-                )
-
-            if record.location_status == "PENDING":
-                if lang.startswith("ta"):
-                    return (
-                        "சரிங்க. உங்க மொபைலுக்கு SMS அனுப்பிருக்கோம். தயவுசெய்து அந்த லிங்கை ஓபன் பண்ணி Location-க்கு அனுமதி கொடுங்க.",
-                        "Alright. We have sent an SMS to your mobile phone. Please open the link and allow location access.",
-                        "sms_location",
-                    )
-                if lang.startswith("hi"):
-                    return (
-                        "ठीक है। हमने आपके मोबाइल पर SMS भेजा है। कृपया लिंक खोलें और लोकेशन की अनुमति दें।",
-                        "Alright. We have sent an SMS to your mobile phone. Please open the link and allow location access.",
-                        "sms_location",
-                    )
-                return (
-                    "Alright. We have sent an SMS to your mobile phone. Please open the link and allow location access.",
-                    "Alright. We have sent an SMS to your mobile phone. Please open the link and allow location access.",
-                    "sms_location",
-                )
-
-            if lang.startswith("ta"):
-                return (
-                    "தயவுசெய்து பதற்றப்படாதீங்க, நோயாளி பக்கத்துல அமைதியா இருங்க. உடனடியா அவசர மருத்துவ உதவியை ஏற்பாடு பண்றோம்.",
-                    "Please don't worry. Stay calm and remain with the patient. We are arranging emergency medical assistance for you.",
-                    None,
-                )
-            if lang.startswith("hi"):
-                return (
-                    "कृपया चिंता न करें। शांत रहें और मरीज़ के पास रहें। हम आपके लिए आपातकालीन चिकित्सा सहायता की व्यवस्था कर रहे हैं।",
-                    "Please don't worry. Stay calm and remain with the patient. We are arranging emergency medical assistance for you.",
-                    None,
-                )
-            return (
-                "Please don't worry. Stay calm and remain with the patient. We are arranging emergency medical assistance for you.",
-                "Please don't worry. Stay calm and remain with the patient. We are arranging emergency medical assistance for you.",
-                None,
-            )
-
-        # HIGH_PANIC: De-escalate in 1 sentence + prioritize SMS location + simple Yes/No question
-        if state == EmotionState.HIGH_PANIC:
-            if sms_just_sent or record.location_status == "PENDING":
-                if record.breathing_status == "UNKNOWN":
-                    if lang.startswith("ta"):
-                        return (
-                            "பதற்றப்படாதீங்க, ஆம்புலன்ஸ் உடனே ஏற்பாடு பண்றேன். SMS லிங்கை அழுத்துங்க; நோயாளி மூச்சு விடுறாரா?",
-                            "Do not panic, I am arranging an ambulance right now. Tap the SMS link; is the patient breathing?",
-                            "consciousness_breathing",
-                        )
-                    if lang.startswith("hi"):
-                        return (
-                            "घबराइए मत, मैं तुरंत एम्बुलेंस भेज रही हूँ। SMS लिंक दबाएँ; क्या मरीज़ सांस ले रहा है?",
-                            "Do not panic, I am arranging an ambulance right now. Tap the SMS link; is the patient breathing?",
-                            "consciousness_breathing",
-                        )
-                    return (
-                        "Stay calm, I am arranging an ambulance right now. Tap the SMS link; is the patient breathing?",
-                        "Stay calm, I am arranging an ambulance right now. Tap the SMS link; is the patient breathing?",
-                        "consciousness_breathing",
-                    )
-                if record.consciousness_status == "UNKNOWN":
-                    if lang.startswith("ta"):
-                        return (
-                            "பதற்றப்படாதீங்க, ஆம்புலன்ஸ் ஏற்பாடு பண்றேன். SMS லிங்கை அழுத்துங்க; அவங்க கண் திறந்து பேசுறாங்களா?",
-                            "Do not panic, I am arranging an ambulance. Tap the SMS link; are they awake and talking?",
-                            "consciousness_breathing",
-                        )
-                    return (
-                        "Stay calm, I am arranging an ambulance right now. Tap the SMS link; are they awake and talking?",
-                        "Stay calm, I am arranging an ambulance right now. Tap the SMS link; are they awake and talking?",
-                        "consciousness_breathing",
-                    )
-
-            if record.consciousness_status == "UNKNOWN":
-                if lang.startswith("ta"):
-                    return (
-                        "பதற்றப்படாதீங்க, உதவி வந்துகொண்டிருக்கு. அவங்க கண் திறந்து பேசுறாங்களா?",
-                        "Stay calm, help is being arranged. Are they awake and talking?",
-                        "consciousness_breathing",
-                    )
-                return (
-                    "Stay calm, help is on the way. Is the patient awake and talking?",
-                    "Stay calm, help is on the way. Is the patient awake and talking?",
-                    "consciousness_breathing",
-                )
-
-            if record.breathing_status == "UNKNOWN":
-                if lang.startswith("ta"):
-                    return (
-                        "பதற்றப்படாதீங்க, உதவி வந்துகொண்டிருக்கு. நோயாளி மூச்சு சீரா விடுறாரா?",
-                        "Stay calm, help is on the way. Is the patient breathing normally?",
-                        "consciousness_breathing",
-                    )
-                return (
-                    "Stay calm, help is on the way. Is the patient breathing normally?",
-                    "Stay calm, help is on the way. Is the patient breathing normally?",
-                    "consciousness_breathing",
-                )
-
-            if record.bleeding_status == "UNKNOWN":
-                if lang.startswith("ta"):
-                    return (
-                        "சரி, ஆம்புலன்ஸ் ஏற்பாடு பண்ணிட்டேன். அதிகமா ரத்தம் கொட்டுதா?",
-                        "Okay, ambulance dispatch is underway. Is there heavy bleeding?",
-                        "bleeding_injury",
-                    )
-                return (
-                    "Okay, ambulance dispatch is underway. Is there heavy bleeding?",
-                    "Okay, ambulance dispatch is underway. Is there heavy bleeding?",
-                    "bleeding_injury",
-                )
-
-        # ANXIOUS_URGENT: Acknowledge urgency first, ask one question at a time
-        if state == EmotionState.ANXIOUS_URGENT:
-            if sms_just_sent:
-                if lang.startswith("ta"):
-                    return (
-                        "உதவி உடனே வருது, SMS லிங்கை கிளிக் பண்ணி Allow Location கொடுங்க. எத்தனை பேருக்கு அடிபட்டுருக்கு?",
-                        "Help is coming immediately, tap the SMS link and allow location. How many people are injured?",
-                        "patient_count",
-                    )
-                return (
-                    "Help is coming right away, please tap the SMS location link. How many people are injured?",
-                    "Help is coming right away, please tap the SMS location link. How many people are injured?",
-                    "patient_count",
-                )
-
-        # CALM_FOCUSED or remaining triage slots
-        if sms_just_sent:
-            if record.consciousness_status == "UNKNOWN" and record.breathing_status == "UNKNOWN":
-                if lang.startswith("ta"):
-                    return (
-                        "உங்க மொபைலுக்கு SMS லிங்க் அனுப்பிருக்கேன், தயவுசெய்து Allow Location கொடுங்க. நோயாளி சுயநினைவோடு மூச்சு விடுறாரா?",
-                        "I have sent an SMS link to your phone, please allow location. Is the patient conscious and breathing?",
-                        "consciousness_breathing",
-                    )
-                if lang.startswith("hi"):
-                    return (
-                        "मैंने आपके फोन पर SMS लिंक भेजा है, कृपया लोकेशन चालू करें। क्या मरीज़ होश में है और सांस ले रहा है?",
-                        "I have sent an SMS link to your phone, please allow location. Is the patient conscious and breathing?",
-                        "consciousness_breathing",
-                    )
-                return (
-                    "I sent an SMS location link to your phone, please tap Allow Location. Is the patient conscious and breathing?",
-                    "I sent an SMS location link to your phone, please tap Allow Location. Is the patient conscious and breathing?",
-                    "consciousness_breathing",
-                )
-            if record.consciousness_status == "UNKNOWN":
-                if lang.startswith("ta"):
-                    return (
-                        "உங்க மொபைலுக்கு SMS லிங்க் அனுப்பிருக்கேன், Allow Location கொடுங்க. அவங்க கண் திறந்து பேசுறாங்களா?",
-                        "I sent an SMS location link to your phone, please allow location. Are they awake and talking?",
-                        "consciousness_breathing",
-                    )
-                return (
-                    "I sent an SMS location link to your phone, please tap Allow Location. Are they awake and talking?",
-                    "I sent an SMS location link to your phone, please tap Allow Location. Are they awake and talking?",
-                    "consciousness_breathing",
-                )
-            if record.breathing_status == "UNKNOWN":
-                if lang.startswith("ta"):
-                    return (
-                        "உங்க மொபைலுக்கு SMS லிங்க் அனுப்பிருக்கேன், Allow Location கொடுங்க. மூச்சு சீரா இருக்கா?",
-                        "I sent an SMS location link to your phone, please allow location. Are they breathing normally?",
-                        "consciousness_breathing",
-                    )
-                return (
-                    "I sent an SMS location link to your phone, please tap Allow Location. Are they breathing normally?",
-                    "I sent an SMS location link to your phone, please tap Allow Location. Are they breathing normally?",
-                    "consciousness_breathing",
-                )
-            if lang.startswith("ta"):
-                return (
-                    "உங்க மொபைலுக்கு SMS லிங்க் அனுப்பிருக்கேன், தயவுசெய்து Allow Location கொடுங்க. ரத்தப்போக்கு அல்லது எலும்பு முறிவு இருக்கா?",
-                    "I sent an SMS link to your phone, please tap Allow Location. Is there any heavy bleeding or major injury?",
-                    "bleeding_injury",
-                )
-            return (
-                "I sent an SMS location link to your phone, please tap Allow Location. Is there any heavy bleeding or major injury?",
-                "I sent an SMS location link to your phone, please tap Allow Location. Is there any heavy bleeding or major injury?",
-                "bleeding_injury",
-            )
-
-        if record.consciousness_status == "UNKNOWN" and record.breathing_status == "UNKNOWN":
-            if lang.startswith("ta"):
-                return (
-                    "நோயாளி சுயநினைவோடு இருக்காங்களா, மூச்சு சீரா இருக்கா?",
-                    "Is the patient conscious and breathing normally?",
-                    "consciousness_breathing",
-                )
-            return (
-                "Is the patient conscious and breathing normally?",
-                "Is the patient conscious and breathing normally?",
-                "consciousness_breathing",
-            )
-
-        if record.consciousness_status == "UNKNOWN":
-            if lang.startswith("ta"):
-                ack = "சரிங்க, மூச்சு இருக்கு." if record.breathing_status == "BREATHING" else "சரிங்க."
-                return (
-                    f"{ack} அவங்க கண் திறந்து பேசுறாங்களா?",
-                    "Okay, noted on breathing. Is the patient awake and talking?",
-                    "consciousness_breathing",
-                )
-            if lang.startswith("hi"):
-                return (
-                    "ठीक है। क्या मरीज़ होश में है और बात कर रहा है?",
-                    "Okay. Is the patient awake and talking?",
-                    "consciousness_breathing",
-                )
-            return (
-                "Okay, noted on breathing. Is the patient awake and talking?",
-                "Okay, noted on breathing. Is the patient awake and talking?",
-                "consciousness_breathing",
-            )
-
-        if record.breathing_status == "UNKNOWN":
-            if lang.startswith("ta"):
-                return (
-                    "நோயாளி மூச்சு சீரா விடுறாரா?",
-                    "Is the patient breathing normally?",
-                    "consciousness_breathing",
-                )
-            return (
-                "Is the patient breathing normally?",
-                "Is the patient breathing normally?",
-                "consciousness_breathing",
-            )
-
-        if record.bleeding_status == "UNKNOWN" and not record.suspected_injuries:
-            if lang.startswith("ta"):
-                return (
-                    "ரத்தப்போக்கு அல்லது தலையில் அடி ஏதாவது இருக்கா?",
-                    "Is there any heavy bleeding or head injury?",
-                    "bleeding_injury",
-                )
-            return (
-                "Is there any heavy bleeding, head injury, or fracture?",
-                "Is there any heavy bleeding, head injury, or fracture?",
-                "bleeding_injury",
-            )
-
-        if record.patient_count is None:
-            if lang.startswith("ta"):
-                return (
-                    "மொத்தம் எத்தனை பேருக்கு அடிபட்டுருக்கு?",
-                    "How many patients are injured in total?",
-                    "patient_count",
-                )
-            return (
-                "How many patients are injured in total?",
-                "How many patients are injured in total?",
-                "patient_count",
-            )
-
-        if record.location_status == "PENDING" and not record.spoken_landmark:
-            if lang.startswith("ta"):
-                return (
-                    "GPS கிடைக்கலைன்னா, பக்கத்துல இருக்க முக்கிய அடையாளத்தைச் சொல்லுங்க.",
-                    "Please tap the SMS link, or tell me the nearest landmark.",
-                    "landmark_fallback",
-                )
-            return (
-                "Please tap the SMS link to share GPS, or tell me the nearest landmark.",
-                "Please tap the SMS link to share GPS, or tell me the nearest landmark.",
-                "landmark_fallback",
-            )
-
-        if record.assigned_ambulance is not None:
-            amb = record.assigned_ambulance
-            if lang.startswith("ta"):
-                return (
-                    f"ஆம்புலன்ஸ் {amb.vehicle_number} {amb.eta_minutes} நிமிஷத்துல வந்துடும். நோயாளியைப் பாதுகாப்பா பாத்துக்கோங்க.",
-                    f"Ambulance {amb.vehicle_number} will arrive in {amb.eta_minutes} minutes. Please keep the patient safe.",
-                    None,
-                )
-            return (
-                f"Ambulance {amb.vehicle_number} will arrive in {amb.eta_minutes} minutes. Please stay with the patient.",
-                f"Ambulance {amb.vehicle_number} will arrive in {amb.eta_minutes} minutes. Please stay with the patient.",
-                None,
-            )
-
-        if lang.startswith("ta"):
-            return (
-                "விவரங்கள் பதிவு பண்ணிட்டேன், தயவுசெய்து SMS லொகேஷன் லிங்கை அழுத்துங்க.",
-                "Details recorded; please tap the SMS location link so I can dispatch the nearest ambulance.",
-                "sms_location",
-            )
-        return (
-            "Details recorded; please tap the SMS location link so I can dispatch the nearest ambulance.",
-            "Details recorded; please tap the SMS location link so I can dispatch the nearest ambulance.",
-            "sms_location",
-        )
-
-    async def _async_try_live_llm(
-        self,
-        record: TriageRecord,
-        caller_text: str,
-        assessment: EmotionAssessment,
-        sms_just_sent: bool,
-    ) -> tuple[str, str, str, dict[str, Any] | None] | None:
-        """Route to Sarvam LLM (Phase 1 Tamil) or AWS Bedrock Nova (Phase 2 Hindi/English)."""
-        base_prompt = build_emergency_system_prompt(record.language, assessment.state, record)
-        json_instruction = (
-            "\n\nRESPONSE FORMAT (strict JSON only, no markdown):\n"
-            '{"spoken": "<max 25 words in caller language>", '
-            '"english": "<English translation for hospital dashboard>", '
-            '"triage_updates": {"consciousness_status": "CONSCIOUS|UNCONSCIOUS|UNKNOWN", '
-            '"breathing_status": "BREATHING|NOT_BREATHING|LABORED|UNKNOWN", '
-            '"bleeding_status": "NONE|MODERATE|HEAVY|UNKNOWN", '
-            '"patient_count": null, "spoken_landmark": ""}}'
-        )
-        if sms_just_sent:
-            json_instruction += "\nNOTE: Location SMS was just sent; briefly instruct caller to tap the SMS link."
-
-        system_prompt = base_prompt + json_instruction
-        prior = list(self._history.get(record.exotel_call_sid, []))
-        turn_messages = prior + [{"role": "user", "content": caller_text}]
-
-        providers: list[str]
-        if record.language.startswith("ta"):
-            providers = ["sarvam", "bedrock"]
-        else:
-            providers = ["bedrock", "sarvam"]
-
-        for provider in providers:
-            raw: str | None = None
-            if provider == "sarvam" and self.settings.sarvam_configured:
-                raw = await self.sarvam.async_chat_completion(
-                    [{"role": "system", "content": system_prompt}, *turn_messages],
-                    max_tokens=150,
-                    temperature=0.35,
-                )
-                provider_name = f"sarvam:{self.settings.sarvam_llm_model}"
-            elif provider == "bedrock" and self.settings.aws_configured and not self.bedrock._access_denied:
-                raw = await self.bedrock.async_converse(
-                    system_prompt=system_prompt,
-                    messages=turn_messages,
-                    max_tokens=150,
-                    temperature=0.35,
-                )
-                provider_name = f"bedrock:{self.settings.bedrock_llm_model_id}"
-            else:
-                continue
-
-            if not raw:
-                continue
-
-            parsed = self.bedrock.parse_structured_reply(raw)
-            if parsed and isinstance(parsed.get("spoken"), str) and parsed["spoken"].strip():
-                spoken = parsed["spoken"].strip()
-                english = str(parsed.get("english") or spoken).strip()
-                updates = parsed.get("triage_updates")
-                return spoken, english, provider_name, updates if isinstance(updates, dict) else None
-
-            # Plain-text response fallback from LLM
-            return raw.strip(), raw.strip(), provider_name, None
-
-        return None
-
-    @staticmethod
-    def _reply_repeats_confirmed_slot(clause: str, record: TriageRecord) -> bool:
-        """Detect when an LLM clause re-asks a confirmed slot or gives unprompted bleeding first-aid."""
-        lower = clause.lower()
-        is_question = "?" in clause or any(
-            q in lower
-            for q in (
-                "முடியுதா", "இருக்கா", "விடுறாரா", "விடுறாங்களா", "பேசுறாங்களா",
-                "எத்தனை பேர்", "கொட்டுதா", "is the patient", "are they", "can he", "can she", "how many",
-            )
-        )
-        if record.breathing_status != "UNKNOWN" and is_question:
-            if any(k in lower for k in ("மூச்சு", "breath", "सांस")):
-                return True
-        if record.consciousness_status != "UNKNOWN" and is_question:
-            if any(k in lower for k in ("சுயநினை", "கண் திறந்து", "பேசுறா", "conscious", "awake", "होश")):
-                return True
-        if record.patient_count is not None and is_question:
-            if any(k in lower for k in ("எத்தனை பேர்", "how many", "कितने लोग")):
-                return True
-        if any(k in lower for k in ("age", "how old", "வயது", "வயசு", "उम्र")) and is_question:
-            return True
-        if record.is_medical_cardiac_or_stroke():
-            if any(k in lower for k in ("எத்தனை பேர்", "how many", "कितने लोग")):
-                return True
-            if is_question and any(k in lower for k in ("chest pain", "நெஞ்சு வலி", "सीने में दर्द")):
-                return True
-        has_bleeding = record.bleeding_status in {"MODERATE", "HEAVY"} or any(
-            "BLEEDING" in i for i in record.suspected_injuries
-        )
-        if not has_bleeding and any(
-            k in lower for k in ("சுத்தமான துணி", "துணியை அழுத்தி", "ரத்தத்தை நிறுத்த", "clean cloth", "press a cloth")
-        ):
-            return True
-        return False
-
-    def _is_duplicate_of_last_agent_turn(self, text: str, call_id: str) -> bool:
-        """Prevent repeating the previous assistant utterance verbatim across turns."""
-        norm = re.sub(r"\s+", " ", text).strip().lower()
-        if not norm:
-            return False
-        for msg in reversed(self._history.get(call_id, [])):
-            if msg.get("role") == "assistant":
-                prev = re.sub(r"\s+", " ", msg.get("content", "")).strip().lower()
-                return bool(prev and (norm == prev or norm in prev or prev in norm))
-        return False
-
-    async def _async_translate_to_english(self, text_spoken: str, language: str) -> str:
-        """Fast non-blocking English gloss for Hospital Dashboard / Voice Console subtitles."""
-        if not text_spoken.strip():
-            return ""
-        # Already plain ASCII English
-        if all(ord(ch) < 128 for ch in text_spoken):
-            return text_spoken
-        if not (self.settings.enable_live_llm and self.settings.sarvam_configured):
-            return text_spoken
-        translated = await self.sarvam.async_chat_completion(
-            [
-                {
-                    "role": "system",
-                    "content": "Translate this emergency medical dispatcher line to concise natural English. Output ONLY the English sentence.",
-                },
-                {"role": "user", "content": f"[{language}] {text_spoken}"},
-            ],
-            max_tokens=70,
-            temperature=0.0,
-        )
-        return (translated or "").strip() or text_spoken
-
-    async def async_stream_caller_turn_clauses(
-        self,
-        record: TriageRecord,
-        caller_text: str,
-        assessment: EmotionAssessment,
-    ):
-        """Stream human spoken clauses immediately as LLM generates them for <1.5s first-audio playback."""
-        call_id = record.exotel_call_sid
-        tool_calls, sms_just_sent = self._prepare_turn_and_tools(record, caller_text, assessment)
-
-        in_cardiac_stroke_triage = record.is_medical_cardiac_or_stroke() and (
-            record.consciousness_status == "UNKNOWN"
-            or record.breathing_status == "UNKNOWN"
-            or record.location_status == "PENDING"
-        )
-        can_stream_sarvam = (
-            self.settings.enable_live_llm
-            and self.settings.sarvam_configured
-            and bool(caller_text.strip())
-            and assessment.state != EmotionState.SHOCK_SILENT
-            and not in_cardiac_stroke_triage
-        )
-
-        if can_stream_sarvam:
-            base_prompt = build_emergency_system_prompt(record.language, assessment.state, record)
-            stream_instruction = (
-                "\n\nSPEAKING STYLE:\n"
-                "- Reply ONLY with the exact spoken words to say on the phone (no JSON, no brackets, no bullet points).\n"
-                "- Sound natural, warm, and human like a real dispatcher. Max 2 short sentences (under 22 words total).\n"
-                "- Follow STRICT TURN CONSTRAINTS above: NEVER re-ask any CONFIRMED FACT, ask ONLY the single NEXT QUESTION GOAL, and NEVER give bleeding first-aid unless bleeding is confirmed."
-            )
-            if record.language.startswith("ta"):
-                stream_instruction += "\n- Write Tamil replies in clear Tamil script (தமிழ் எழுத்துக்கள்), not Romanized Tanglish, so TTS sounds natural."
-            if sms_just_sent:
-                stream_instruction += "\n- Mention briefly that you just sent a location SMS link."
-            system_prompt = base_prompt + stream_instruction
-            prior = list(self._history.get(call_id, []))
-            turn_messages = prior + [{"role": "user", "content": caller_text}]
-
-            buf = ""
-            emitted_parts: list[str] = []
-            clauses_emitted = 0
-            words_emitted = 0
-            rejected_for_repeat = False
-            provider_name = f"sarvam:{self.settings.sarvam_llm_model}"
-
-            async for delta in self.sarvam.async_stream_chat_completion(
-                [{"role": "system", "content": system_prompt}, *turn_messages],
-                max_tokens=95,
-                temperature=0.25,
-            ):
-                buf += delta
-                # Flush first sentence/clause quickly once >= 14 chars and punctuation hits
-                while True:
-                    match = re.search(r"[.?!।](?:\s|$)", buf)
-                    if not match or match.end() < 14:
-                        break
-                    clause = buf[: match.end()].strip()
-                    buf = buf[match.end() :].lstrip()
-                    if not clause:
-                        continue
-                    if self._reply_repeats_confirmed_slot(clause, record) or (
-                        clauses_emitted == 0 and self._is_duplicate_of_last_agent_turn(clause, call_id)
-                    ):
-                        if clauses_emitted == 0:
-                            rejected_for_repeat = True
-                        break
-                    if clauses_emitted >= 2 or words_emitted >= 24:
-                        break
-                    clauses_emitted += 1
-                    words_emitted += len(clause.split())
-                    emitted_parts.append(clause)
-                    yield ("clause", clause, provider_name, tool_calls)
-                if rejected_for_repeat or clauses_emitted >= 2:
-                    break
-
-            if not rejected_for_repeat and clauses_emitted < 2 and words_emitted < 24:
-                rem = buf.strip()
-                if rem:
-                    if self._reply_repeats_confirmed_slot(rem, record) or (
-                        clauses_emitted == 0 and self._is_duplicate_of_last_agent_turn(rem, call_id)
-                    ):
-                        if clauses_emitted == 0:
-                            rejected_for_repeat = True
-                    else:
-                        clauses_emitted += 1
-                        emitted_parts.append(rem)
-                        yield ("clause", rem, provider_name, tool_calls)
-
-            full_spoken = " ".join(emitted_parts).strip()
-            if full_spoken and clauses_emitted > 0 and not rejected_for_repeat:
-                english_gloss = await self._async_translate_to_english(full_spoken, record.language)
-                self._record_history_turn(call_id, caller_text, full_spoken)
-                yield (
-                    "done",
-                    AgentReply(
-                        text_spoken=full_spoken,
-                        text_english=english_gloss,
-                        language=record.language,
-                        emotion_state=assessment.state,
-                        pace=assessment.adaptation.pace,
-                        tone=assessment.adaptation.tone,
-                        pause_sensitivity=assessment.adaptation.pause_sensitivity,
-                        tool_calls=tool_calls,
-                        system_prompt_snapshot=system_prompt,
-                        llm_provider=provider_name,
-                    ),
-                    provider_name,
-                    tool_calls,
-                )
-                return
-
-        # Fallback: non-streaming deterministic/Bedrock path (also used if streamed LLM repeated a confirmed slot)
-        spoken, english, asked_slot = self._compose_clinical_reply(
-            record=record,
-            caller_text=caller_text,
-            assessment=assessment,
-            sms_just_sent=sms_just_sent,
-        )
-        if asked_slot:
-            self._last_question_slot[call_id] = asked_slot
-        self._record_history_turn(call_id, caller_text, spoken)
-        reply = AgentReply(
-            text_spoken=spoken,
-            text_english=english,
-            language=record.language,
-            emotion_state=assessment.state,
-            pace=assessment.adaptation.pace,
-            tone=assessment.adaptation.tone,
-            pause_sensitivity=assessment.adaptation.pause_sensitivity,
-            tool_calls=tool_calls,
-            system_prompt_snapshot=build_emergency_system_prompt(record.language, assessment.state, record),
-        )
-        yield ("clause", spoken, reply.llm_provider, tool_calls)
-        yield ("done", reply, reply.llm_provider, tool_calls)
-
-    def _try_sarvam_llm(
-        self,
-        record: TriageRecord,
-        caller_text: str,
-        assessment: EmotionAssessment,
-    ) -> str | None:
-        """Optional live Sarvam-M chat completion call with fail-safe fallback."""
-        try:
-            system_prompt = build_emergency_system_prompt(record.language, assessment.state, record)
-            payload = json.dumps(
-                {
-                    "model": self.settings.sarvam_llm_model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": caller_text},
-                    ],
-                    "max_tokens": 80,
-                    "temperature": 0.2,
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                "https://api.sarvam.ai/v1/chat/completions",
-                data=payload,
-                headers={
-                    "Content-Type": "application/json",
-                    "api-subscription-key": self.settings.sarvam_api_key,
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=3.5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                content = (data["choices"][0]["message"].get("content") or "").strip()
-                return content or None
-        except Exception:
-            return None

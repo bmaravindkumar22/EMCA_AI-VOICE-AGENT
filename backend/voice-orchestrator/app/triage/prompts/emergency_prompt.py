@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from app.models import EMOTION_ADAPTATIONS, EmotionState, TriageRecord
+from app.models import EMOTION_ADAPTATIONS, EmotionState, TriageRecord, TriageSeverity
 
 _PROMPTS_DIR = Path(__file__).resolve().parent
 
@@ -26,70 +26,130 @@ def build_emergency_system_prompt(
     )
 
     adaptation = EMOTION_ADAPTATIONS[emotion_state]
-    lines = [
-        rendered,
-        "",
-        "VOICE ADAPTATION DIRECTIVE:",
-        f"- Pace: {adaptation.pace}x | Tone: {adaptation.tone} | Pause Sensitivity: {adaptation.pause_sensitivity}",
-        f"- Strategy: {adaptation.conversational_strategy}",
-    ]
+    lines = [rendered, "", f"Right now: {adaptation.conversational_strategy}"]
 
     if triage is not None:
-        confirmed: list[str] = []
+        known: list[str] = []
         if triage.consciousness_status != "UNKNOWN":
-            confirmed.append(f"Consciousness={triage.consciousness_status} (DO NOT ask if awake/conscious again)")
+            known.append(f"consciousness: {triage.consciousness_status}")
         if triage.breathing_status != "UNKNOWN":
-            confirmed.append(f"Breathing={triage.breathing_status} (DO NOT ask if breathing again)")
+            known.append(f"breathing: {triage.breathing_status}")
         if triage.bleeding_status != "UNKNOWN":
-            confirmed.append(f"Bleeding={triage.bleeding_status} (DO NOT ask about bleeding again)")
+            known.append(f"bleeding: {triage.bleeding_status}")
         if triage.patient_count is not None:
-            confirmed.append(f"PatientCount={triage.patient_count} (DO NOT ask how many people again)")
-        if "CHEST_PAIN" in triage.suspected_injuries or "CARDIAC_ARREST" in triage.suspected_injuries:
-            confirmed.append("ChestPain/Cardiac already reported (DO NOT ask about chest pain again)")
-        if "STROKE" in triage.suspected_injuries:
-            confirmed.append("Stroke symptoms already reported (DO NOT re-ask)")
+            known.append(f"people hurt: {triage.patient_count}")
+        if triage.suspected_injuries:
+            known.append(f"injuries: {', '.join(triage.suspected_injuries)}")
         if triage.spoken_landmark or triage.location_status != "PENDING":
-            confirmed.append(
-                f"Location={triage.address_text or triage.spoken_landmark or triage.location_status}"
-            )
+            known.append(f"location: {triage.address_text or triage.spoken_landmark or triage.location_status}")
 
         if triage.consciousness_status == "UNKNOWN":
-            next_goal = "Ask ONLY if the patient is conscious and responding (1 short question)."
+            next_goal = "whether the patient is awake and responding"
         elif triage.breathing_status == "UNKNOWN":
-            next_goal = "Ask ONLY if the patient is breathing normally (1 short question)."
+            next_goal = "whether the patient is breathing normally"
         elif triage.bleeding_status == "UNKNOWN" and not triage.suspected_injuries:
-            next_goal = "Ask ONLY if there is heavy bleeding or major injury (1 short question)."
+            next_goal = "whether there is heavy bleeding or a serious injury"
         elif triage.patient_count is None and not triage.is_medical_cardiac_or_stroke():
-            next_goal = "Ask ONLY how many people are injured (1 short question)."
-        elif triage.location_status == "PENDING" and not triage.spoken_landmark:
-            next_goal = "Ask ONLY to open the SMS link and allow location access."
+            next_goal = "how many people are hurt"
+        elif triage.location_status == "PENDING" and triage.sms_failures and not triage.sms_sent:
+            next_goal = (
+                "the exact address or nearest landmark"
+                if not triage.spoken_landmark
+                else "nothing; keep them company, the desk has their landmark"
+            )
+        elif triage.location_status == "PENDING":
+            next_goal = "their location: they need to tap the SMS link and allow it"
         else:
-            next_goal = "Reassure calmly and instruct them to remain with the patient; do not repeat answered questions."
+            next_goal = "nothing more; keep them company and answer what they ask"
 
-        has_bleeding = triage.bleeding_status in {"MODERATE", "HEAVY"} or any(
-            "BLEEDING" in i for i in triage.suspected_injuries
-        )
-        first_aid_rule = (
-            "Bleeding confirmed: you may give 1 short cloth-pressure instruction."
-            if has_bleeding
-            else "NO bleeding confirmed yet: do NOT give bleeding/cloth-pressure first-aid."
-        )
+        if triage.assigned_ambulance:
+            unit = triage.assigned_ambulance
+            dispatch_rule = (
+                f"Ambulance {unit.vehicle_number}, driver {unit.driver_name}, IS on the way, about {unit.eta_minutes} "
+                "minutes. Tell them not to worry. Give the number or time if they ask."
+            )
+        elif triage.location_status == "PENDING":
+            dispatch_rule = (
+                "NO ambulance has been sent. NEVER say or imply that one is sent, started or coming. "
+                "A spoken landmark is not enough: say the ambulance needs the location from the SMS link."
+            )
+        else:
+            dispatch_rule = (
+                "Location received but NO ambulance is assigned yet. Say you are arranging one. "
+                "NEVER say it has been sent, started or is coming, and give no arrival time."
+            )
+
+        if triage.sms_failures and not triage.sms_sent and triage.location_status == "PENDING":
+            dispatch_rule = (
+                "NO ambulance has been sent. NEVER say one is sent or coming. The location SMS could NOT be sent: "
+                "never mention an SMS or a link. Ask for the address and say the emergency desk is being told."
+            )
+
+        answered = [
+            topic
+            for topic, done in (
+                ("breathing", triage.breathing_status != "UNKNOWN"),
+                ("whether they are awake or can talk", triage.consciousness_status != "UNKNOWN"),
+                ("bleeding", triage.bleeding_status != "UNKNOWN"),
+            )
+            if done
+        ]
+        if answered:
+            lines.append(
+                f"ALREADY ANSWERED. Do not ask or ask them to check again: {', '.join(answered)}. "
+                "Only if they report a change. If nothing is left to ask, end without a question."
+            )
+        lines.append("Never give the same instruction two replies in a row.")
+        if triage.location_status == "PENDING":
+            lines.append(
+                "If they say the link has not come or will not open, do not troubleshoot the phone: "
+                "ask for the address and the nearest landmark so the desk can see it."
+            )
+        if triage.desk_alerted:
+            lines.append("The emergency desk HAS received an urgent alert with what you know. You may say so once.")
+        else:
+            lines.append("The desk has not been alerted yet: do not say you have told anyone.")
+        if triage.triage_severity == TriageSeverity.CRITICAL:
+            lines.append(
+                "LIFE IN DANGER NOW. Follow the LIFE IN DANGER rules: command first, under 18 words, no sympathy sentence."
+            )
+        if triage.sms_disabled and triage.location_status == "PENDING":
+            dispatch_rule = (
+                "NO ambulance has been sent yet. NEVER mention an SMS, message or link. NEVER say it is being sent, "
+                "will leave, or is coming soon. The place must be found on the map first: say that, and get the area "
+                "name and a well-known place nearby."
+            )
+            if triage.landmark_not_found:
+                dispatch_rule += (
+                    f" '{triage.landmark_not_found}' could NOT be found on the map. Say so and ask for the area name "
+                    "or a bigger well-known place."
+                )
+            next_goal = "the area name and a well-known place nearby"
+            lines.append(
+                "THE PLACE COMES FIRST. One short question, under 15 words, only about where they are. Do not ask "
+                "about breathing or bleeding in the same reply."
+            )
+
+        if triage.closing:
+            lines.append(
+                "THE CALL IS ENDING: the ambulance is assigned and they have been told. Reply in one short, warm "
+                "sentence. Ask NO questions."
+            )
+        if (triage.patient_count or 0) >= 3:
+            lines.append(
+                f"MANY PEOPLE HURT ({triage.patient_count}). Tell them to also call 108 now for more ambulances, "
+                "once. Ask them to keep the injured from moving and to start with those not breathing or bleeding heavily."
+            )
+        if triage.landmark_not_found and triage.location_status == "PENDING":
+            lines.append("We still cannot place them: also tell them to call 108 while we keep trying.")
+        if triage.sms_disabled:
+            lines.append("There is NO SMS and NO link on this call. Never mention either one.")
 
         lines.extend(
             [
-                "",
-                "CURRENT LIVE CALL STATE:",
-                f"- SMS Location Sent: {triage.sms_sent} | Location Status: {triage.location_status}",
-                f"- Consciousness: {triage.consciousness_status} | Breathing: {triage.breathing_status}",
-                f"- Bleeding: {triage.bleeding_status} | Injuries: {triage.suspected_injuries or 'Unknown'}",
-                f"- Patient Count: {triage.patient_count if triage.patient_count is not None else 'Unknown'}",
-                f"- Missing Slots: {', '.join(triage.missing_triage_slots()) or 'None'}",
-                f"- Assigned Ambulance: {triage.assigned_ambulance.vehicle_number if triage.assigned_ambulance else 'Not yet'}",
-                "",
-                "STRICT TURN CONSTRAINTS:",
-                f"- CONFIRMED FACTS (NEVER RE-ASK): {'; '.join(confirmed) if confirmed else 'None yet'}",
-                f"- YOUR SINGLE NEXT QUESTION GOAL: {next_goal}",
-                f"- FIRST-AID RULE: {first_aid_rule}",
+                f"You already know (do not ask again): {'; '.join(known) or 'nothing yet'}.",
+                f"Still to find out, when the moment is right: {next_goal}.",
+                f"The truth about help (never contradict this): {dispatch_rule}",
             ]
         )
     return "\n".join(lines)

@@ -1,82 +1,120 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  AppState,
   Linking,
   Modal,
   SafeAreaView,
   ScrollView,
-  StyleSheet,
   Text,
-  TextInput,
   TouchableOpacity,
   View
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import * as Location from "expo-location";
 import {
-  fetchFleet,
+  fetchMe,
   postTripStatus,
   respondToOffer,
-  sendLocationHeartbeat,
+  savePushToken,
+  SignedOut,
   setDriverStatus
 } from "./src/api";
-import { DEFAULT_DISPATCH_API_URL, toWsUrl } from "./src/config";
+import { toWsUrl } from "./src/config";
+import { Login } from "./src/Login";
+import { getPushToken } from "./src/push";
+import { loadSession, saveSession, Session } from "./src/session";
+import { styles } from "./src/styles";
+import { startTracking, stopTracking } from "./src/tracking";
 import { ActiveMission, AmbulanceStatus, AmbulanceUnit, DispatchOfferPayload } from "./src/types";
+
+const CALLER_STATE: Record<string, string> = {
+  HIGH_PANIC: "The caller is panicking",
+  URGENT_STRESSED: "The caller is stressed",
+  CALM_FOCUSED: "The caller is calm",
+  SHOCK_SILENT: "The caller has gone quiet"
+};
 
 const TRIP_STEPS: Array<{
   key: ActiveMission["trip_step"];
   label: string;
 }> = [
-  { key: "EN_ROUTE_SCENE", label: "1. En Route to Scene" },
-  { key: "ARRIVED_AT_SCENE", label: "2. Arrived at Scene" },
-  { key: "PATIENT_ONBOARD", label: "3. Patient Onboard" },
-  { key: "EN_ROUTE_HOSPITAL", label: "4. En Route to Hospital" },
-  { key: "HANDED_OVER", label: "5. Handed Over (Complete)" }
+  { key: "EN_ROUTE_SCENE", label: "On the way" },
+  { key: "ARRIVED_AT_SCENE", label: "Reached the patient" },
+  { key: "PATIENT_ONBOARD", label: "Patient on board" },
+  { key: "EN_ROUTE_HOSPITAL", label: "Driving to hospital" },
+  { key: "HANDED_OVER", label: "Handed over" }
 ];
 
 export default function App() {
-  const [apiBase, setApiBase] = useState(DEFAULT_DISPATCH_API_URL);
-  const [fleet, setFleet] = useState<AmbulanceUnit[]>([]);
-  const [selectedAmbId, setSelectedAmbId] = useState("22222222-2222-2222-2222-222222222101");
-  const [status, setStatus] = useState<AmbulanceStatus>("AVAILABLE");
+  const [session, setSession] = useState<Session | null | undefined>(undefined);
+
+  useEffect(() => {
+    loadSession().then(setSession, (err) => {
+      console.error(err);
+      setSession(null);
+    });
+  }, []);
+
+  async function change(next: Session | null) {
+    if (!next) await stopTracking();
+    await saveSession(next);
+    setSession(next);
+  }
+
+  if (session === undefined) return null;
+  return session ? <Duty session={session} onSignOut={() => change(null)} /> : <Login onSignedIn={change} />;
+}
+
+function Duty({ session, onSignOut }: { session: Session; onSignOut: () => void }) {
+  const [unit, setUnit] = useState<AmbulanceUnit | null>(null);
+  const [status, setStatus] = useState<AmbulanceStatus>("OFFLINE");
   const [wsConnected, setWsConnected] = useState(false);
-  const [coords, setCoords] = useState({ lat: 13.0827, lng: 80.2707 });
+  const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [pendingOffer, setPendingOffer] = useState<DispatchOfferPayload | null>(null);
   const [countdown, setCountdown] = useState(15);
   const [mission, setMission] = useState<ActiveMission | null>(null);
-  const [logMsg, setLogMsg] = useState("Ready");
+  const [logMsg, setLogMsg] = useState("");
+  const [pushProblem, setPushProblem] = useState("");
   const wsRef = useRef<WebSocket | null>(null);
+  const ambulanceId = unit?.id ?? "";
+
+  function fail(err: unknown, fallback: string) {
+    if (err instanceof SignedOut) return onSignOut();
+    console.error(err);
+    setLogMsg(err instanceof Error ? err.message : fallback);
+  }
 
   useEffect(() => {
-    fetchFleet(apiBase)
-      .then((units) => {
-        setFleet(units);
-        const match = units.find((u) => u.id === selectedAmbId) || units[0];
-        if (match) {
-          setSelectedAmbId(match.id);
-          setStatus(match.status);
-          if (match.lat != null && match.lng != null) {
-            setCoords({ lat: match.lat, lng: match.lng });
-          }
-        }
+    fetchMe(session)
+      .then(({ ambulance }) => {
+        setUnit(ambulance);
+        setStatus(ambulance.status);
       })
-      .catch((err) => setLogMsg(err.message));
-  }, [apiBase]);
+      .catch((err) => fail(err, "Cannot reach dispatch"));
+    getPushToken()
+      .then((token) => savePushToken(session, token))
+      .catch((err) => {
+        console.error(err);
+        setPushProblem(`Job alerts only arrive while this app is open: ${err.message}.`);
+      });
+  }, [session]);
 
   // Connect driver WebSocket channel
   useEffect(() => {
-    if (!selectedAmbId) return;
+    if (!ambulanceId) return;
     let closed = false;
     let retryId: ReturnType<typeof setTimeout> | undefined;
 
     function connect() {
       if (closed) return;
-      const ws = new WebSocket(toWsUrl(apiBase, selectedAmbId));
+      const ws = new WebSocket(toWsUrl(session.apiBase, ambulanceId), ["bearer", session.token]);
       wsRef.current = ws;
 
       ws.onopen = () => {
         setWsConnected(true);
-        setLogMsg("Driver WS live");
+        setLogMsg("");
       };
+      ws.onerror = () => console.error("Dispatch connection error", ws.url);
       ws.onclose = () => {
         setWsConnected(false);
         if (!closed) retryId = setTimeout(connect, 2500);
@@ -108,7 +146,7 @@ export default function App() {
           setCountdown(Math.max(1, Math.round(offer.timeout_seconds || 15)));
         } else if (type === "dispatch.offer_cancelled") {
           setPendingOffer(null);
-          setLogMsg("Offer timed out / cancelled");
+          setLogMsg("The job went to another ambulance");
         } else if (type === "dispatch.assigned_manual") {
           setPendingOffer(null);
           setStatus("DISPATCHED");
@@ -127,12 +165,17 @@ export default function App() {
     }
 
     connect();
+    // A socket can die silently while the phone sleeps; reconnecting also re-sends an open job.
+    const wake = AppState.addEventListener("change", (state) => {
+      if (state === "active") wsRef.current?.close();
+    });
     return () => {
       closed = true;
+      wake.remove();
       if (retryId) clearTimeout(retryId);
       wsRef.current?.close();
     };
-  }, [apiBase, selectedAmbId]);
+  }, [session, ambulanceId]);
 
   // 15-second SOS countdown timer
   useEffect(() => {
@@ -149,64 +192,30 @@ export default function App() {
     return () => clearInterval(id);
   }, [pendingOffer]);
 
-  // Live 4-second GPS heartbeat while ON DUTY / DISPATCHED
+  // Report position while on duty, including with the screen locked.
   useEffect(() => {
-    if (status === "OFFLINE") return;
-    let active = true;
-
-    async function tickLocation() {
-      let nextLat = coords.lat;
-      let nextLng = coords.lng;
-      let speedKmh = 0;
-      let heading = 0;
-
-      try {
-        const perm = await Location.getForegroundPermissionsAsync();
-        if (perm.status === "granted") {
-          const pos = await Location.getCurrentPositionAsync({
-            accuracy: Location.Accuracy.Balanced
-          });
-          nextLat = pos.coords.latitude;
-          nextLng = pos.coords.longitude;
-          speedKmh = pos.coords.speed ? Math.max(0, pos.coords.speed * 3.6) : 0;
-          heading = pos.coords.heading || 0;
-          if (active) setCoords({ lat: nextLat, lng: nextLng });
-        }
-      } catch {
-        // Fallback to simulated/last coordinates when running without GPS hardware
-      }
-
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: "location",
-            lat: nextLat,
-            lng: nextLng,
-            heading,
-            speed_kmh: speedKmh
-          })
-        );
-      } else {
-        sendLocationHeartbeat(apiBase, selectedAmbId, nextLat, nextLng, heading, speedKmh).catch(() => {});
-      }
+    if (!ambulanceId) return;
+    if (status === "OFFLINE") {
+      stopTracking().catch((err) => fail(err, "Could not stop location sharing"));
+      return;
     }
-
-    const timer = setInterval(tickLocation, 4000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [apiBase, selectedAmbId, status, coords.lat, coords.lng]);
+    startTracking(ambulanceId).catch((err) => fail(err, "Location is not being shared"));
+    const timer = setInterval(async () => {
+      const pos = await Location.getLastKnownPositionAsync();
+      if (pos) setCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [ambulanceId, status === "OFFLINE"]);
 
   async function toggleDuty() {
     const next: AmbulanceStatus = status === "OFFLINE" ? "AVAILABLE" : "OFFLINE";
     try {
-      await Location.requestForegroundPermissionsAsync().catch(() => {});
-      const updated = await setDriverStatus(apiBase, selectedAmbId, next, coords.lat, coords.lng);
+      if (next === "AVAILABLE") await startTracking(ambulanceId);
+      const updated = await setDriverStatus(session, ambulanceId, next, coords?.lat, coords?.lng);
       setStatus(updated.status);
-      setLogMsg(`Duty set to ${updated.status}`);
+      setLogMsg("");
     } catch (err) {
-      setLogMsg(err instanceof Error ? err.message : "Failed to toggle duty");
+      fail(err, "Duty was not changed");
     }
   }
 
@@ -215,7 +224,7 @@ export default function App() {
     const offer = pendingOffer;
     setPendingOffer(null);
     try {
-      await respondToOffer(apiBase, offer.offer_id, selectedAmbId, decision);
+      await respondToOffer(session, offer.offer_id, ambulanceId, decision);
       if (decision === "ACCEPT") {
         setStatus("DISPATCHED");
         setMission({
@@ -231,115 +240,99 @@ export default function App() {
           eta_seconds: offer.eta_seconds,
           trip_step: "EN_ROUTE_SCENE"
         });
-        setLogMsg("SOS Accepted! Navigating to scene.");
+        setLogMsg("Job accepted");
       } else {
-        setLogMsg("Offer rejected; returned to AVAILABLE");
+        setLogMsg("Job declined");
       }
     } catch (err) {
-      setLogMsg(err instanceof Error ? err.message : "Offer decision failed");
+      fail(err, "Your answer was not sent");
     }
   }
 
   async function advanceTrip(step: ActiveMission["trip_step"]) {
     if (!mission) return;
     try {
-      await postTripStatus(apiBase, selectedAmbId, step);
+      await postTripStatus(session, ambulanceId, step);
       if (step === "HANDED_OVER") {
         setMission(null);
         setStatus("AVAILABLE");
-        setLogMsg("Handover complete. Unit AVAILABLE.");
+        setLogMsg("Handover complete");
       } else {
         setMission({ ...mission, trip_step: step });
-        setLogMsg(`Trip updated: ${step}`);
+        setLogMsg("");
       }
     } catch (err) {
-      setLogMsg(err instanceof Error ? err.message : "Trip update failed");
+      fail(err, "Trip update failed");
     }
   }
 
   function openMapsNavigation() {
     if (!mission || mission.lat == null || mission.lng == null) return;
     const url = `https://www.google.com/maps/dir/?api=1&destination=${mission.lat},${mission.lng}&travelmode=driving`;
-    Linking.openURL(url).catch(() => {});
+    Linking.openURL(url).catch((err) => setLogMsg(`Cannot open maps: ${err.message}`));
   }
-
-  const activeUnit = fleet.find((u) => u.id === selectedAmbId);
 
   return (
     <SafeAreaView style={styles.safe}>
-      <StatusBar style="light" />
+      <StatusBar style="dark" />
       <ScrollView contentContainerStyle={styles.container}>
         <View style={styles.header}>
-          <Text style={styles.title}>108 Ambulance Driver</Text>
+          <Text style={styles.title}>Ambulance driver</Text>
           <Text style={[styles.wsBadge, wsConnected ? styles.wsLive : styles.wsDown]}>
-            {wsConnected ? "WS LIVE" : "OFFLINE"}
+            {wsConnected ? "Connected" : "Not connected"}
           </Text>
         </View>
 
         <View style={styles.card}>
-          <Text style={styles.label}>Dispatch API URL</Text>
-          <TextInput
-            style={styles.input}
-            value={apiBase}
-            onChangeText={setApiBase}
-            autoCapitalize="none"
-          />
-
-          <Text style={styles.label}>Vehicle Unit</Text>
-          <View style={styles.unitRow}>
-            {(fleet.length ? fleet : [{ id: selectedAmbId, vehicle_number: "TN-01-EM-1081", ambulance_type: "ALS" as const }]).map((u) => (
-              <TouchableOpacity
-                key={u.id}
-                style={[styles.unitChip, selectedAmbId === u.id && styles.unitChipActive]}
-                onPress={() => setSelectedAmbId(u.id)}
-              >
-                <Text style={styles.unitText}>{u.vehicle_number}</Text>
-              </TouchableOpacity>
-            ))}
-          </View>
+          <Text style={styles.statusValue}>{unit?.vehicle_number ?? "Loading your ambulance"}</Text>
+          {unit && <Text style={styles.muted}>{unit.driver_name}, {unit.ambulance_type}</Text>}
 
           <View style={styles.statusRow}>
             <View>
-              <Text style={styles.label}>Duty Status</Text>
-              <Text style={styles.statusValue}>{status}</Text>
-              {activeUnit && <Text style={styles.muted}>{activeUnit.driver_name} · {activeUnit.ambulance_type}</Text>}
+              <Text style={styles.label}>Duty</Text>
+              <Text style={styles.statusValue}>{status === "OFFLINE" ? "Off duty" : status.replace(/_/g, " ").toLowerCase()}</Text>
             </View>
             <TouchableOpacity
               style={[styles.dutyBtn, status === "OFFLINE" ? styles.dutyOn : styles.dutyOff]}
               onPress={toggleDuty}
             >
-              <Text style={styles.btnText}>{status === "OFFLINE" ? "GO AVAILABLE" : "GO OFFLINE"}</Text>
+              <Text style={styles.btnText}>{status === "OFFLINE" ? "Go on duty" : "Go off duty"}</Text>
             </TouchableOpacity>
           </View>
-          <Text style={styles.muted}>GPS Heartbeat: {coords.lat.toFixed(4)}, {coords.lng.toFixed(4)} · {logMsg}</Text>
+          <Text style={styles.muted}>{coords ? `GPS ${coords.lat.toFixed(4)}, ${coords.lng.toFixed(4)}` : "No GPS position yet"}</Text>
+          {!!logMsg && <Text style={styles.notice}>{logMsg}</Text>}
+          {!!pushProblem && <Text style={styles.notice}>{pushProblem}</Text>}
+          <TouchableOpacity onPress={onSignOut}>
+            <Text style={styles.link}>Sign out</Text>
+          </TouchableOpacity>
         </View>
 
         {mission ? (
           <View style={styles.missionCard}>
-            <Text style={styles.sevBadge}>{mission.triage_severity} MISSION</Text>
+            <Text style={styles.sevBadge}>{mission.triage_severity.toLowerCase()} case</Text>
             <Text style={styles.missionAddr}>{mission.address_text}</Text>
             <Text style={styles.missionSummary}>
-              {mission.injury_summary || "Emergency trauma dispatch — check scene immediately."}
+              {mission.injury_summary || "No injury details yet. Check on arrival."}
             </Text>
             {mission.emotion_state && (
-              <Text style={styles.muted}>Caller Emotion: {mission.emotion_state}</Text>
+              <Text style={styles.muted}>{CALLER_STATE[mission.emotion_state] ?? ""}</Text>
             )}
 
             <View style={styles.actionRow}>
               <TouchableOpacity style={styles.navBtn} onPress={openMapsNavigation}>
-                <Text style={styles.btnText}>Navigate (Maps)</Text>
+                <Text style={styles.btnText}>Directions</Text>
               </TouchableOpacity>
               {!!mission.caller_phone && (
                 <TouchableOpacity
                   style={styles.callBtn}
-                  onPress={() => Linking.openURL(`tel:${mission.caller_phone}`).catch(() => {})}
+                  onPress={() => Linking.openURL(`tel:${mission.caller_phone}`).catch((err) => setLogMsg(`Cannot call: ${err.message}`))}
                 >
-                  <Text style={styles.btnText}>Call Bystander</Text>
+                  <Text style={styles.btnText}>Call the caller</Text>
                 </TouchableOpacity>
               )}
             </View>
 
-            <Text style={styles.label}>Trip Lifecycle</Text>
+            <Text style={styles.label}>Update the trip</Text>
             {TRIP_STEPS.map((s) => (
               <TouchableOpacity
                 key={s.key}
@@ -352,7 +345,7 @@ export default function App() {
           </View>
         ) : (
           <View style={styles.card}>
-            <Text style={styles.muted}>Standby — listening for 15-second SOS dispatch offers...</Text>
+            <Text style={styles.muted}>Waiting for a job.</Text>
           </View>
         )}
       </ScrollView>
@@ -360,15 +353,15 @@ export default function App() {
       <Modal visible={Boolean(pendingOffer)} transparent animationType="slide">
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
-            <Text style={styles.modalTimer}>SOS DISPATCH OFFER · {countdown}s</Text>
-            <Text style={styles.modalSev}>{pendingOffer?.triage_severity} EMERGENCY</Text>
+            <Text style={styles.modalTimer}>New job, {countdown} s to answer</Text>
+            <Text style={styles.modalSev}>{pendingOffer?.triage_severity.toLowerCase()} case</Text>
             <Text style={styles.modalText}>
-              {((pendingOffer?.distance_meters || 0) / 1000).toFixed(1)} km ·{" "}
-              {Math.max(1, Math.round((pendingOffer?.eta_seconds || 300) / 60))} mins ETA
+              {((pendingOffer?.distance_meters ?? 0) / 1000).toFixed(1)} km,{" "}
+              {Math.max(1, Math.round((pendingOffer?.eta_seconds ?? 0) / 60))} min away
             </Text>
-            <Text style={styles.modalAddr}>{pendingOffer?.address_text || "GPS Coordinates Locked"}</Text>
+            <Text style={styles.modalAddr}>{pendingOffer?.address_text || "Location on map"}</Text>
             <Text style={styles.modalSummary}>
-              {pendingOffer?.injury_summary || "Immediate trauma response requested"}
+              {pendingOffer?.injury_summary || "No injury details yet"}
             </Text>
 
             <View style={styles.modalButtons}>
@@ -376,13 +369,13 @@ export default function App() {
                 style={styles.rejectBtn}
                 onPress={() => handleOfferDecision("REJECT")}
               >
-                <Text style={styles.btnText}>REJECT</Text>
+                <Text style={styles.btnText}>Decline</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.acceptBtn}
                 onPress={() => handleOfferDecision("ACCEPT")}
               >
-                <Text style={styles.btnText}>ACCEPT</Text>
+                <Text style={styles.btnText}>Accept</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -391,46 +384,3 @@ export default function App() {
     </SafeAreaView>
   );
 }
-
-const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: "#060b16" },
-  container: { padding: 16, gap: 14 },
-  header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  title: { color: "#f8fafc", fontSize: 20, fontWeight: "700" },
-  wsBadge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999, fontSize: 12, fontWeight: "700" },
-  wsLive: { backgroundColor: "#14532d", color: "#86efac" },
-  wsDown: { backgroundColor: "#78350f", color: "#fde68a" },
-  card: { backgroundColor: "#0f172a", borderWidth: 1, borderColor: "#24324d", borderRadius: 14, padding: 14, gap: 10 },
-  label: { color: "#94a3b8", fontSize: 12, fontWeight: "600" },
-  input: { backgroundColor: "#060b16", color: "#f8fafc", borderWidth: 1, borderColor: "#24324d", borderRadius: 10, padding: 10 },
-  unitRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  unitChip: { backgroundColor: "#1e293b", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8 },
-  unitChipActive: { backgroundColor: "#1d4ed8" },
-  unitText: { color: "#fff", fontSize: 12, fontWeight: "600" },
-  statusRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginTop: 4 },
-  statusValue: { color: "#38bdf8", fontSize: 18, fontWeight: "700" },
-  muted: { color: "#94a3b8", fontSize: 12 },
-  dutyBtn: { paddingHorizontal: 16, paddingVertical: 12, borderRadius: 10 },
-  dutyOn: { backgroundColor: "#16a34a" },
-  dutyOff: { backgroundColor: "#dc2626" },
-  btnText: { color: "#fff", fontWeight: "700", textAlign: "center" },
-  missionCard: { backgroundColor: "#111c33", borderWidth: 1, borderColor: "#ef4444", borderRadius: 14, padding: 14, gap: 10 },
-  sevBadge: { color: "#fca5a5", fontWeight: "800", fontSize: 13 },
-  missionAddr: { color: "#fff", fontSize: 17, fontWeight: "700" },
-  missionSummary: { color: "#e2e8f0", fontSize: 14 },
-  actionRow: { flexDirection: "row", gap: 10 },
-  navBtn: { flex: 1, backgroundColor: "#2563eb", padding: 12, borderRadius: 10 },
-  callBtn: { flex: 1, backgroundColor: "#0d9488", padding: 12, borderRadius: 10 },
-  stepBtn: { backgroundColor: "#1e293b", padding: 12, borderRadius: 10 },
-  stepBtnActive: { backgroundColor: "#16a34a" },
-  modalBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.78)", justifyContent: "center", padding: 18 },
-  modalCard: { backgroundColor: "#131c2e", borderWidth: 2, borderColor: "#ef4444", borderRadius: 18, padding: 20, gap: 10 },
-  modalTimer: { color: "#fca5a5", fontSize: 15, fontWeight: "800", textAlign: "center" },
-  modalSev: { color: "#fff", fontSize: 22, fontWeight: "800", textAlign: "center" },
-  modalText: { color: "#86efac", fontSize: 16, fontWeight: "700", textAlign: "center" },
-  modalAddr: { color: "#f8fafc", fontSize: 15, textAlign: "center" },
-  modalSummary: { color: "#cbd5e1", fontSize: 13, textAlign: "center" },
-  modalButtons: { flexDirection: "row", gap: 12, marginTop: 10 },
-  rejectBtn: { flex: 1, backgroundColor: "#475569", padding: 16, borderRadius: 12 },
-  acceptBtn: { flex: 1, backgroundColor: "#16a34a", padding: 16, borderRadius: 12 }
-});

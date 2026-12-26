@@ -21,10 +21,8 @@ from app.models.schemas import (
     TriageSeverity,
 )
 from app.services.allocator import AmbulanceAllocator
-from app.services.eta import ETACalculator
-from app.services.locks import InMemoryLockAndTokenStore
-from app.services.repository import InMemoryDispatchRepository
 from app.services.ws_hub import DispatchWebSocketHub
+from tests.fakes import FakeETA, InMemoryDispatchRepository, InMemoryLockAndTokenStore
 
 
 class TestAmbulanceAllocator(unittest.TestCase):
@@ -32,11 +30,10 @@ class TestAmbulanceAllocator(unittest.TestCase):
         self.settings = Settings(
             offer_timeout_seconds=0.15,
             max_dispatch_attempts=3,
-            seed_demo_fleet=True,
         )
-        self.repo = InMemoryDispatchRepository(seed_demo=True)
+        self.repo = InMemoryDispatchRepository()
         self.locks = InMemoryLockAndTokenStore()
-        self.eta = ETACalculator(self.settings)
+        self.eta = FakeETA(self.settings)
         self.hub = DispatchWebSocketHub()
         self.allocator = AmbulanceAllocator(
             settings=self.settings,

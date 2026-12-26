@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,13 +10,17 @@ from pydantic import BaseModel
 
 from app.dependencies import DispatchContainer, get_container
 from app.models.schemas import (
+    LocationStatus,
     IncidentCreateRequest,
     IncidentTriagePatch,
     PrepStatusRequest,
     ReassignRequest,
     TranscriptCreateRequest,
 )
+from app.services.geocode import GeocodeError, Geocoder
+from app.services.tracking import tracking_view
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["incidents"])
 
 
@@ -85,6 +90,63 @@ async def get_incident_detail(
         "assigned_ambulance": assigned_amb.model_dump(mode="json") if assigned_amb else None,
         "hospital": hospital.model_dump(mode="json") if hospital else None,
     }
+
+
+class LandmarkRequest(BaseModel):
+    landmark: str = ""
+    area: str = ""  # the locality in its map spelling; speech often spells it differently
+
+
+@router.post("/incidents/{incident_id}/locate")
+async def locate_by_landmark(
+    incident_id: str,
+    body: LandmarkRequest,
+    c: DispatchContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Place the incident from what the caller said, then send the nearest ambulance."""
+    incident = await c.repo.get_incident(incident_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail=f"Unknown incident: {incident_id}")
+    if incident.lat is not None:
+        return {"found": True, "name": incident.address_text, "lat": incident.lat, "lng": incident.lng}
+    # A call with no position yet has no hospital, so search around the one on record.
+    hospital = await c.repo.get_hospital(incident.hospital_id) if incident.hospital_id else None
+    hospital = hospital or next(iter(await c.repo.list_hospitals()), None)
+    if hospital is None:
+        raise HTTPException(status_code=409, detail="No hospital is set up to search around")
+    try:
+        place = await Geocoder(c.settings.geocoder_url).locate(body.landmark, body.area, hospital.lat, hospital.lng)
+        logger.warning("Place search landmark=%r area=%r -> %s", body.landmark, body.area, place and place.name)
+    except GeocodeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if place is None:
+        return {"found": False}
+
+    label = f"{place.name} ({'from what the caller said' if place.precise else 'area only, confirm the spot'})"
+    updated = await c.repo.set_incident_location(
+        incident_id=incident.id, lat=place.lat, lng=place.lng, accuracy_m=200.0 if place.precise else 1500.0,
+        address_text=label, location_status=LocationStatus.MANUAL,
+    ) or incident
+    await c.ws_hub.broadcast_hospital(
+        updated.hospital_id,
+        "incident.location_locked",
+        {"incident_id": updated.id, "call_sid": updated.exotel_call_sid, "lat": place.lat, "lng": place.lng,
+         "accuracy_m": updated.location_accuracy_m, "address_text": label, "location_status": "MANUAL",
+         "source": "landmark"},
+    )
+    c.allocator.start_allocation_background(updated.id)
+    return {"found": True, "name": place.name, "precise": place.precise, "lat": place.lat, "lng": place.lng}
+
+
+@router.get("/incidents/{incident_id}/tracking")
+async def get_incident_tracking(
+    incident_id: str,
+    c: DispatchContainer = Depends(get_container),
+) -> dict[str, Any]:
+    incident = await c.repo.get_incident(incident_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail=f"Unknown incident: {incident_id}")
+    return await tracking_view(c, incident)
 
 
 @router.patch("/incidents/{incident_id}/triage")

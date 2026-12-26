@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import contextlib
 import logging
 from dataclasses import dataclass, field
@@ -39,7 +40,7 @@ class AllocationResult:
 
 
 class AmbulanceAllocator:
-    """Ranks PostGIS/in-memory candidates, acquires distributed locks, and drives 15s failover offers."""
+    """Ranks PostGIS candidates, acquires distributed locks, and drives 15s failover offers."""
 
     def __init__(
         self,
@@ -54,6 +55,8 @@ class AmbulanceAllocator:
         self.locks = locks
         self.eta = eta
         self.ws_hub = ws_hub
+        self._open_offers: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._push_tasks: set[asyncio.Task[None]] = set()
         self._pending_decisions: dict[str, asyncio.Future[str]] = {}
         self._active_tasks: dict[str, asyncio.Task[AllocationResult]] = {}
         self._http_client: httpx.AsyncClient | None = None
@@ -78,9 +81,53 @@ class AmbulanceAllocator:
         existing = self._active_tasks.get(incident_id)
         if existing is not None and not existing.done():
             return existing
-        task = asyncio.create_task(self.allocate_for_incident(incident_id))
+        task = asyncio.create_task(self._allocate_or_alarm(incident_id))
         self._active_tasks[incident_id] = task
         return task
+
+    def open_offer(self, ambulance_id: str) -> dict[str, Any] | None:
+        """The offer still waiting on this driver, for an app that was closed when it was sent."""
+        deadline, payload = self._open_offers.get(ambulance_id, (0.0, {}))
+        left = int(deadline - time.monotonic())
+        if left < 1 or payload.get("offer_id") not in self._pending_decisions:
+            return None
+        return {**payload, "timeout_seconds": left}
+
+    async def _push(self, ambulance_id: str) -> None:
+        """Wake the driver's phone. No patient details leave through the push service."""
+        try:
+            token = await self.repo.push_token_for_ambulance(ambulance_id)
+            if not token:
+                return
+            resp = await self._get_http_client().post(
+                "https://exp.host/--/api/v2/push/send",
+                json={"to": token, "title": "New emergency job", "body": "Open the app to answer.",
+                      "sound": "default", "priority": "high", "channelId": "jobs"},
+            )
+            resp.raise_for_status()
+            if resp.json().get("data", {}).get("status") == "error":
+                logger.error("Push to ambulance %s refused: %s", ambulance_id, resp.json()["data"].get("message"))
+        except Exception as exc:
+            logger.error("Push to ambulance %s failed: %s", ambulance_id, exc)
+
+    async def _allocate_or_alarm(self, incident_id: str) -> AllocationResult:
+        """If allocation crashes, log it and raise the dashboard alarm so a person takes over."""
+        try:
+            return await self.allocate_for_incident(incident_id)
+        except Exception as exc:
+            logger.exception("Allocation failed for incident %s", incident_id)
+            incident = await self.repo.get_incident(incident_id)
+            if incident is not None:
+                await self.ws_hub.broadcast_hospital(
+                    incident.hospital_id,
+                    "dispatch.manual_intervention_required",
+                    {
+                        "incident_id": incident.id,
+                        "call_sid": incident.exotel_call_sid,
+                        "reason": f"Automatic dispatch failed: {exc}",
+                    },
+                )
+            raise
 
     async def _rank_candidates(
         self,
@@ -186,7 +233,11 @@ class AmbulanceAllocator:
                     "address_text": incident.address_text or "",
                 }
                 await self.ws_hub.broadcast_hospital(incident.hospital_id, "dispatch.offer_created", offer_payload)
+                self._open_offers[amb.id] = (time.monotonic() + self.settings.offer_timeout_seconds, offer_payload)
                 await self.ws_hub.send_to_driver(amb.id, "dispatch.offer", offer_payload)
+                push = asyncio.create_task(self._push(amb.id))
+                self._push_tasks.add(push)
+                push.add_done_callback(self._push_tasks.discard)
 
                 try:
                     decision = await asyncio.wait_for(
@@ -286,9 +337,10 @@ class AmbulanceAllocator:
 
         fut = self._pending_decisions.get(offer_id)
         if fut is not None and not fut.done():
+            # Save before waking the waiter so this response already shows the decision.
+            status = OfferStatus.ACCEPTED if normalized == "ACCEPT" else OfferStatus.REJECTED
+            updated = await self.repo.update_offer_status(offer_id, status)
             fut.set_result(normalized)
-            await asyncio.sleep(0)
-            updated = await self.repo.get_offer(offer_id)
             return updated or offer
 
         # Direct resolution if no waiter is currently attached
@@ -395,9 +447,11 @@ class AmbulanceAllocator:
         if not base:
             return
         try:
-            await self._get_http_client().post(
+            resp = await self._get_http_client().post(
                 f"{base}/api/v1/sessions/{incident.exotel_call_sid}/dispatch-notify",
                 json=payload,
+                headers={"X-Service-Key": self.settings.service_key},
             )
+            resp.raise_for_status()
         except Exception as exc:
-            logger.debug("Voice orchestrator dispatch-notify skipped (%s)", exc)
+            logger.error("Caller was not told about the ambulance, voice agent unreachable: %s", exc)

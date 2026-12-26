@@ -82,3 +82,10 @@ export interface DispatchAlert {
   reason: string;
   timestamp: string;
 }
+
+export interface Tracking {
+  stage: "waiting_location" | "finding" | "on_the_way" | "arrived" | "to_hospital" | "done" | "cancelled";
+  destination: { lat: number; lng: number; name?: string } | null;
+  eta_seconds: number | null;
+  distance_meters: number | null;
+}

@@ -1,0 +1,65 @@
+:root {
+  --navy: #0e2740; --ground: #e6edf3; --ink: #14202b; --muted: #55687a; --line: #d3dee7;
+  --red: #d7261e; --yellow: #f5c400; --green: #12805c; --blue: #1b59b5;
+  --chevron: repeating-linear-gradient(135deg, var(--yellow) 0 14px, var(--red) 14px 28px);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 17px/1.45 "Anek Latin", "Anek Tamil", "Anek Devanagari", system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+h1, h2, p { margin: 0; }
+button, input, a { font: inherit; }
+button, a.big { cursor: pointer; }
+:focus-visible { outline: 3px solid var(--yellow); outline-offset: 2px; }
+
+header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 16px 18px 22px; color: #fff; background: var(--chevron) bottom / 100% 6px no-repeat, var(--navy); }
+header h1 { font-size: 22px; }
+header p { color: #9db8d2; font-size: 14px; }
+.chip { padding: 3px 12px; border-radius: 99px; font-size: 14px; font-weight: 700; }
+.ok { background: #dcf1e8; color: var(--green); }
+.bad { background: var(--yellow); color: var(--ink); }
+
+main, #signin { max-width: 520px; margin: 0 auto; }
+main { display: grid; gap: 14px; padding: 14px; }
+section { background: #fff; border-radius: 18px; padding: 18px; }
+.label { color: var(--muted); font-size: 14px; }
+.state { font-size: 28px; font-weight: 800; line-height: 1.2; }
+.duty { display: flex; justify-content: space-between; align-items: center; gap: 12px; border-left: 10px solid #8796a5; }
+.duty.on { border-left-color: var(--green); }
+.notice { background: #fff4cc; border-radius: 12px; padding: 12px 14px; }
+
+.big { display: block; min-height: 58px; padding: 16px 20px; border: 0; border-radius: 14px; color: #fff; font-weight: 800; text-align: center; text-decoration: none; }
+.red { background: var(--red); } .green { background: var(--green); } .blue { background: var(--blue); }
+.navy { background: var(--navy); } .grey { background: #5d7185; }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
+
+.offer { border: 4px solid var(--red); animation: ring 1.2s ease-in-out infinite alternate; }
+@keyframes ring { from { box-shadow: 0 0 0 0 rgb(215 38 30 / .35); } to { box-shadow: 0 0 0 10px rgb(215 38 30 / 0); } }
+@media (prefers-reduced-motion: reduce) { .offer { animation: none; } }
+.timer { color: var(--red); font-weight: 700; } .timer b { font-size: 34px; }
+.offer h2 { font-size: 30px; }
+.where { font-size: 20px; font-weight: 700; }
+.job { padding-top: 0; overflow: hidden; }
+.band { margin: 0 -18px 14px; padding: 10px 18px; background: var(--red); color: #fff; font-weight: 800; }
+.job h2 { font-size: 24px; line-height: 1.25; margin-bottom: 6px; }
+ol { margin: 18px 0 0; padding: 0; list-style: none; }
+ol button { width: 100%; display: flex; gap: 12px; align-items: center; padding: 14px; margin-bottom: 8px; border: 2px solid var(--line); border-radius: 12px; background: #fff; color: var(--ink); font-weight: 700; text-align: left; }
+ol button::before { content: ""; width: 16px; height: 16px; border-radius: 50%; border: 3px solid #8796a5; flex: none; }
+ol button.done { background: #e5f4ee; border-color: var(--green); }
+ol button.done::before { background: var(--green); border-color: var(--green); }
+
+#map { height: 260px; border-radius: 18px; isolation: isolate; }
+.waiting { text-align: center; color: var(--muted); }
+.waiting img { width: 200px; background: var(--navy); border-radius: 50% / 22%; padding: 18px 12px; margin-bottom: 10px; }
+.plain { border: 0; background: none; color: var(--blue); text-decoration: underline; padding: 8px; }
+
+#signin { display: grid; gap: 16px; padding: 0 20px 32px; }
+.brand { margin: 0 -20px; padding: 40px 20px 36px; text-align: center; color: #fff; background: var(--chevron) bottom / 100% 12px no-repeat, var(--navy); }
+.brand img { width: 240px; max-width: 80%; }
+#signin label { display: grid; gap: 4px; font-weight: 700; }
+#signin input { padding: 14px; border: 2px solid var(--line); border-radius: 12px; background: #fff; }
+.error { color: var(--red); }
+.away { display: flex; align-items: baseline; gap: 8px; margin: 4px 0 10px; }
+.away b { font-size: 46px; line-height: 1; font-weight: 800; color: var(--navy); }
+.away span { color: var(--muted); }
+section { box-shadow: 0 10px 28px -22px rgb(14 39 64 / .6); }
+.state { letter-spacing: -.01em; }

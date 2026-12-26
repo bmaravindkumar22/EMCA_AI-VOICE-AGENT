@@ -32,12 +32,12 @@ class TestEmotionDetector(unittest.TestCase):
 
     def test_lexical_tamil_and_english_panic_triggers(self) -> None:
         ta = analyze_lexical_distress("ஐயோ ரத்தம் கொட்டுது மூச்சு விடல சீக்கிரம் வாங்க")
-        self.assertGreaterEqual(ta.panic_score, 0.85)
+        self.assertGreaterEqual(ta.panic_score, 0.93)
         self.assertIn("not_breathing", ta.medical_flags)
         self.assertIn("heavy_bleeding", ta.medical_flags)
 
         en = analyze_lexical_distress("Please hurry, so much blood, not breathing!")
-        self.assertGreaterEqual(en.panic_score, 0.85)
+        self.assertGreaterEqual(en.panic_score, 0.93)
         self.assertIn("not_breathing", en.medical_flags)
 
     def test_state_machine_transitions_and_adaptations(self) -> None:
@@ -62,7 +62,7 @@ class TestEmotionDetector(unittest.TestCase):
             transcript_text="ஐயோ! ரத்தம் கொட்டுது! சீக்கிரம் வாங்க!",
         )
         self.assertEqual(panic.state, EmotionState.HIGH_PANIC)
-        self.assertEqual(panic.adaptation.pace, 0.85)
+        self.assertEqual(panic.adaptation.pace, 0.93)
         self.assertEqual(panic.adaptation.tone, "calm_lower_register")
 
         shock = detector.assess(
@@ -71,7 +71,7 @@ class TestEmotionDetector(unittest.TestCase):
             trailing_silence_s=4.0,
         )
         self.assertEqual(shock.state, EmotionState.SHOCK_SILENT)
-        self.assertEqual(shock.adaptation.pace, 0.88)
+        self.assertEqual(shock.adaptation.pace, 0.93)
         self.assertEqual(shock.adaptation.pause_sensitivity, "low")
 
     def test_short_quiet_word_not_shock_and_tanglish_panic_detected(self) -> None:

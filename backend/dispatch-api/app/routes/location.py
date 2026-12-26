@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.dependencies import DispatchContainer, get_container
 from app.models.schemas import LocationStatus, LocationSubmitRequest
+from app.services.tracking import tracking_view
 
 router = APIRouter(prefix="/api/v1", tags=["location"])
 
@@ -78,8 +79,9 @@ async def get_location_link(
         "address_text": incident.address_text or "",
         "latitude": incident.lat,
         "longitude": incident.lng,
-        "assigned_ambulance": assigned_amb.model_dump(mode="json") if assigned_amb else None,
+        "assigned_ambulance": assigned_amb.model_dump(mode="json", exclude={"fcm_token"}) if assigned_amb else None,
         "estimated_eta_seconds": incident.estimated_eta_seconds,
+        "tracking": await tracking_view(c, incident),
     }
 
 

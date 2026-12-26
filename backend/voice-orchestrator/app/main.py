@@ -8,25 +8,33 @@ import contextlib
 import html
 import json
 import logging
+import os
 import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
 
-from app.adapters.audio_utils import synthesize_test_audio
 from app.config import Settings
-from app.legacy_ws import VoiceAgentServer, _encode_ws_frame, _read_ws_frame  # noqa: F401
+from app.auth import AuthMiddleware
+from app.errors import ProviderError
 from app.models import AgentEvent
 from app.orchestrator import TurnOutcome, VoiceOrchestrator
-from app.web.location_page import render_location_page
-from app.web.voice_console import render_voice_console
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("emca")
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+LOCATION_WEB_DIR = Path(
+    os.getenv("LOCATION_WEB_DIR")
+    or Path(__file__).resolve().parents[min(3, len(Path(__file__).resolve().parents) - 1)]
+    / "frontend" / "sms-location-web"
+)
 
 
 class LocationSubmission(BaseModel):
@@ -39,8 +47,6 @@ class LocationSubmission(BaseModel):
     source: str = "gps"
     landmark_note: str = ""
     address_text: str = ""
-    token: str = ""
-    call_id: str = ""
 
 
 class EndCallRequest(BaseModel):
@@ -85,7 +91,6 @@ def _serialize_voice_outcome(
         "tts_provider": tts.provider if tts else "",
         "sample_rate": tts.sample_rate if tts else sample_rate,
         "audio_b64": base64.b64encode(tts.pcm_bytes).decode("ascii") if (tts and tts.pcm_bytes) else "",
-        "audio_mp3_b64": base64.b64encode(tts.mp3_bytes).decode("ascii") if (tts and tts.mp3_bytes) else "",
         "barge_in_triggered": outcome.barge_in_triggered,
     }
     if extra:
@@ -103,6 +108,8 @@ async def _silence_monitor_loop(orchestrator: VoiceOrchestrator, call_id: str) -
             return
         if (
             session.shock_checked_in
+            or session.triage.closing
+            or session.to_desk
             or session.shock_checkin_count >= 2
             or session.processing_turn
             or session.is_bot_speaking_now()
@@ -112,9 +119,9 @@ async def _silence_monitor_loop(orchestrator: VoiceOrchestrator, call_id: str) -
         # Only trigger check-in if caller has actually been silent past threshold
         has_caller_spoken = any(t.speaker == "CALLER" for t in session.transcript)
         if session.shock_checkin_count == 0:
-            eff_threshold = max(threshold, 7.0) if has_caller_spoken else max(threshold, 5.0)
+            eff_threshold = max(threshold, 16.0) if has_caller_spoken else max(threshold, 9.0)
         else:
-            eff_threshold = max(threshold * 2.5, 12.0)
+            eff_threshold = max(threshold * 2.5, 25.0)
         elapsed = session.silence_elapsed_seconds()
         if elapsed >= eff_threshold:
             try:
@@ -139,11 +146,14 @@ def create_app(
     orchestrator: VoiceOrchestrator | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI Emotion-Assisted Voice Agent application."""
+    from_environment = settings is None and orchestrator is None
     resolved_settings = settings or Settings.from_env()
     orch = orchestrator or VoiceOrchestrator(resolved_settings)
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI):
+        if from_environment:
+            resolved_settings.require_runtime()
         fastapi_app.state.orchestrator = orch
         try:
             yield
@@ -156,6 +166,20 @@ def create_app(
         lifespan=lifespan,
     )
     fastapi_app.state.orchestrator = orch
+    fastapi_app.add_middleware(AuthMiddleware, settings=resolved_settings)
+
+    @fastapi_app.post("/api/v1/auth/login")
+    async def login(request: Request) -> Response:
+        """Accounts live in dispatch-api; the test console signs in through here."""
+        base = orch.settings.dispatch_api_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(f"{base}/api/v1/auth/login", content=await request.body(),
+                                         headers={"Content-Type": "application/json"})
+        except httpx.HTTPError as exc:
+            logger.error("Sign-in failed, dispatch API unreachable: %s", type(exc).__name__)
+            raise HTTPException(status_code=502, detail="Cannot reach the dispatch server") from exc
+        return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
 
     @fastapi_app.get("/health")
     async def health() -> dict[str, Any]:
@@ -173,157 +197,111 @@ def create_app(
         }
 
     @fastapi_app.get("/api/v1/diagnostics")
-    async def api_diagnostics(probe: bool = True) -> dict[str, Any]:
-        """Live probe of STT, LLM, TTS, and fault-tolerance fallbacks without exposing secrets."""
+    async def api_diagnostics() -> dict[str, Any]:
+        """Call every live provider once and report the real result."""
         from app.models import EMOTION_ADAPTATIONS, EmotionState
 
-        result: dict[str, Any] = {
-            "sarvam": {
-                "configured": orch.settings.sarvam_configured,
-                "stt_model": orch.settings.sarvam_stt_model,
-                "tts_model": orch.settings.sarvam_tts_model,
-                "llm_model": orch.settings.sarvam_llm_model,
-            },
-            "aws": {
-                "configured": orch.settings.aws_configured,
-                "region": orch.settings.aws_region,
-                "bedrock_model": orch.settings.bedrock_llm_model_id,
-                "bedrock_access_denied": orch.engine.bedrock._access_denied,
-                "polly_access_denied": orch.polly._access_denied,
-            },
-            "exotel_sms": {"configured": orch.settings.exotel_sms_configured},
-            "dispatch_api": {"configured": orch.settings.dispatch_api_configured},
-        }
-        if not probe:
-            return result
-
         adapt = EMOTION_ADAPTATIONS[EmotionState.CALM_FOCUSED]
-        tts_res = await orch.sarvam.async_synthesize_pcm("வணக்கம்", adapt, language_code="ta-IN", sample_rate=16000)
-        result["sarvam"]["tts_ok"] = tts_res.provider == "sarvam_bulbul"
-        result["sarvam"]["tts_provider"] = tts_res.provider
-        result["sarvam"]["tts_latency_ms"] = tts_res.latency_ms
-        result["sarvam"]["neural_fallback_ok"] = tts_res.provider in {"sarvam_bulbul", "edge_neural_tts"}
+        ping = [{"role": "user", "content": "Reply with OK."}]
 
-        if tts_res.provider == "sarvam_bulbul" and tts_res.pcm_bytes:
-            stt_res = await orch.sarvam.async_transcribe_pcm(tts_res.pcm_bytes, sample_rate=16000, language_code="ta-IN")
-            result["sarvam"]["stt_ok"] = bool(stt_res.transcript.strip()) and stt_res.provider != "sarvam_error"
-            result["sarvam"]["stt_provider"] = stt_res.provider
-            result["sarvam"]["stt_sample_transcript"] = stt_res.transcript
-            result["sarvam"]["stt_latency_ms"] = stt_res.latency_ms
-        else:
-            result["sarvam"]["stt_ok"] = False
-            result["sarvam"]["stt_provider"] = "skipped_tts_failed"
+        async def check(call: Any) -> dict[str, Any]:
+            started = time.perf_counter()
+            try:
+                await call
+            except ProviderError as exc:
+                logger.error("Diagnostics: %s", exc)
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "latency_ms": round((time.perf_counter() - started) * 1000)}
 
-        t0 = time.perf_counter()
-        llm_reply = await orch.sarvam.async_chat_completion(
-            [{"role": "user", "content": "Say வணக்கம் in 2 Tamil words."}],
-            max_tokens=20,
-            temperature=0.0,
+        async def speech_to_text() -> None:
+            audio = await orch.sarvam.async_synthesize_pcm("வணக்கம்", adapt, "ta-IN", 16000)
+            await orch.sarvam.async_transcribe_pcm(audio.pcm_bytes, 16000, "ta-IN")
+
+        async def dispatch_health() -> None:
+            await orch.dispatch_client._send("GET", "/health", {})
+
+        results = await asyncio.gather(
+            check(orch.sarvam.async_synthesize_pcm("வணக்கம்", adapt, "ta-IN", 16000)),
+            check(speech_to_text()),
+            check(orch.sarvam.async_chat_completion(ping)),
+            check(orch.engine.bedrock.async_converse("Reply with OK.", ping, max_tokens=10)),
+            check(orch.polly.async_synthesize_ssml_pcm("Hello", adapt, language_code="en-IN", sample_rate=16000)),
+            check(dispatch_health()),
         )
-        result["sarvam"]["llm_ok"] = bool(llm_reply)
-        result["sarvam"]["llm_latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-        result["sarvam"]["llm_sample"] = (llm_reply or "")[:60]
-
-        if orch.settings.aws_configured:
-            bedrock_reply = await orch.engine.bedrock.async_converse(
-                "Reply with OK.", [{"role": "user", "content": "ping"}], max_tokens=10
-            )
-            result["aws"]["bedrock_ok"] = bool(bedrock_reply)
-            result["aws"]["bedrock_access_denied"] = orch.engine.bedrock._access_denied
-            polly_pcm = await orch.polly.async_synthesize_ssml_pcm(
-                "Hello", adapt, language_code="en-IN", sample_rate=16000
-            )
-            result["aws"]["polly_ok"] = bool(polly_pcm)
-            result["aws"]["polly_access_denied"] = orch.polly._access_denied
-            result["aws"]["fallback_active"] = orch.engine.bedrock._access_denied or orch.polly._access_denied
-
-        return result
+        names = ["Sarvam voice", "Sarvam speech-to-text", "Sarvam LLM", "Bedrock Nova", "Amazon Polly", "Dispatch API"]
+        return {"services": dict(zip(names, results))}
 
     @fastapi_app.get("/", response_class=HTMLResponse)
     @fastapi_app.get("/voice-test", response_class=HTMLResponse)
-    async def voice_console() -> HTMLResponse:
-        return HTMLResponse(render_voice_console())
+    async def voice_console() -> FileResponse:
+        return FileResponse(WEB_DIR / "voice_console.html")
 
     @fastapi_app.get("/l/{token}", response_class=HTMLResponse)
-    async def location_micro_page(token: str) -> HTMLResponse:
-        session = orch.get_session_by_token(token)
-        lang = session.triage.language if session else orch.settings.default_language
-        return HTMLResponse(render_location_page(token=token, language=lang, call_found=session is not None))
+    async def location_micro_page(token: str) -> FileResponse:
+        return FileResponse(LOCATION_WEB_DIR / "index.html")
+
+    @fastapi_app.get("/src/{name}")
+    async def location_asset(name: str) -> FileResponse:
+        if name not in {"main.js", "style.css", "ambulance.svg"}:
+            raise HTTPException(status_code=404)
+        return FileResponse(LOCATION_WEB_DIR / "src" / name)
 
     @fastapi_app.get("/api/v1/location-link/{token}")
     async def get_location_link_status(token: str) -> dict[str, Any]:
         session = orch.get_session_by_token(token)
-        if session is None:
-            raise HTTPException(status_code=404, detail="Unknown or expired location token")
-        triage = session.triage
+        # dispatch-api holds the trip, so the link keeps working after the call and after a restart.
+        case: dict[str, Any] = {}
+        try:
+            case = await orch.dispatch_client.location_link(token)
+        except ProviderError as exc:
+            unknown = "HTTP 404" in str(exc)
+            if not unknown:
+                logger.error("Tracking unavailable: %s", exc)
+                raise HTTPException(status_code=502, detail="Tracking is unavailable right now") from exc
+            if session is None:
+                raise HTTPException(status_code=404, detail="Unknown or expired location token") from exc
+        triage = session.triage if session else None
         return {
             "valid": True,
-            "call_id": session.call_id,
-            "language": triage.language,
-            "location_status": triage.location_status,
-            "address_text": triage.address_text,
-            "latitude": triage.latitude,
-            "longitude": triage.longitude,
-            "assigned_ambulance": asdict(triage.assigned_ambulance) if triage.assigned_ambulance else None,
+            "language": triage.language if triage else case.get("language"),
+            "location_status": case.get("location_status") or (triage.location_status if triage else "PENDING"),
+            "address_text": case.get("address_text") or (triage.address_text if triage else ""),
+            "tracking": case.get("tracking"),
         }
 
     @fastapi_app.post("/api/v1/location-link/{token}")
     async def submit_location_link(token: str, body: LocationSubmission) -> dict[str, Any]:
-        eff_accuracy = body.accuracy_m if body.accuracy_m is not None else (body.accuracy if body.accuracy is not None else 10.0)
-        eff_address = body.address_text.strip() or body.landmark_note.strip() or "GPS Pin Location"
+        accuracy = body.accuracy_m if body.accuracy_m is not None else (body.accuracy or 0.0)
+        address = body.address_text.strip() or body.landmark_note.strip() or f"{body.lat:.5f}, {body.lng:.5f}"
         try:
             outcome = await orch.async_handle_location_webhook(
-                token_or_call_id=token,
-                lat=body.lat,
-                lng=body.lng,
-                accuracy_m=eff_accuracy,
-                address_text=eff_address,
-                source=body.source,
-                landmark_note=body.landmark_note,
+                token_or_call_id=token, lat=body.lat, lng=body.lng, accuracy_m=accuracy,
+                address_text=address, source=body.source, landmark_note=body.landmark_note,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            # The call is no longer held here (server restarted); dispatch-api still knows the link.
+            try:
+                await orch.dispatch_client.submit_location(
+                    token_or_call_id=token, lat=body.lat, lng=body.lng, accuracy_m=accuracy,
+                    address_text=address, source=body.source, landmark_note=body.landmark_note,
+                )
+            except ProviderError as failed:
+                if "HTTP 404" in str(failed):
+                    raise HTTPException(status_code=404, detail="Unknown or expired location link") from exc
+                raise HTTPException(status_code=502, detail="Location not saved. Call the emergency number again.") from failed
+            return {"status": "received"}
+        except ProviderError as exc:
+            raise HTTPException(status_code=502, detail="Location not saved. Stay on the call and tell us where you are.") from exc
 
-        session = orch.get_session_by_token(token) or orch.sessions.get(token)
-        triage = session.triage if session else None
+        session = orch.get_session_by_token(token) or orch.sessions[token]
         return {
-            "status": "dispatched",
-            "call_id": session.call_id if session else "",
-            "location_status": triage.location_status if triage else "RECEIVED",
-            "address_text": triage.address_text if triage else eff_address,
-            "assigned_ambulance": asdict(triage.assigned_ambulance) if (triage and triage.assigned_ambulance) else None,
+            "status": "received",
+            "call_id": session.call_id,
+            "location_status": session.triage.location_status,
+            "address_text": session.triage.address_text,
+            "assigned_ambulance": None,
             "reply": outcome.reply.text_spoken if outcome.reply else "",
-            "reply_english": outcome.reply.text_english if outcome.reply else "",
-            "events": [asdict(e) for e in outcome.events],
         }
-
-    @fastapi_app.post("/webhooks/location-received")
-    async def legacy_location_webhook(body: LocationSubmission) -> JSONResponse:
-        token_or_id = body.token or body.call_id
-        if not token_or_id:
-            return JSONResponse(status_code=400, content={"error": "Missing token or call_id"})
-        eff_accuracy = body.accuracy_m if body.accuracy_m is not None else (body.accuracy if body.accuracy is not None else 10.0)
-        eff_address = body.address_text.strip() or body.landmark_note.strip() or "GPS Pin Location"
-        try:
-            outcome = await orch.async_handle_location_webhook(
-                token_or_call_id=token_or_id,
-                lat=body.lat,
-                lng=body.lng,
-                accuracy_m=eff_accuracy,
-                address_text=eff_address,
-                source=body.source,
-                landmark_note=body.landmark_note,
-            )
-        except KeyError as exc:
-            return JSONResponse(status_code=400, content={"error": str(exc)})
-        return JSONResponse(
-            status_code=200,
-            content={
-                "status": "dispatched",
-                "reply": outcome.reply.text_spoken if outcome.reply else "",
-                "events": [asdict(e) for e in outcome.events],
-            },
-        )
 
     @fastapi_app.post("/api/v1/webhooks/exotel/sms-status")
     async def exotel_sms_status(request: Request) -> dict[str, Any]:
@@ -360,6 +338,13 @@ def create_app(
             "</Response>"
         )
         return Response(content=xml, media_type="application/xml")
+
+    @fastapi_app.get("/api/v1/exotel/next")
+    async def exotel_next_step(CallSid: str = "") -> Response:  # noqa: N803 - Exotel's parameter name
+        """For a Passthru applet after the Voicebot: 302 means the call is finished, 200 means ring the desk."""
+        session = orch.sessions.get(CallSid)
+        done = session is not None and session.hangup.is_set() and not session.handoff.is_set()
+        return Response(status_code=302 if done else 200)
 
     @fastapi_app.get("/sessions")
     @fastapi_app.get("/api/v1/sessions")
@@ -424,9 +409,23 @@ def create_app(
                 for frame in outcome.outbound_exotel_frames:
                     await websocket.send_text(frame)
 
+        receive_task: asyncio.Task[str] | None = None
+        handoff_task: asyncio.Task[Any] | None = None
+        hangup_task: asyncio.Task[Any] | None = None
         try:
             while True:
-                raw_text = await websocket.receive_text()
+                receive_task = receive_task or asyncio.create_task(websocket.receive_text())
+                waiting = {receive_task} | {t for t in (handoff_task, hangup_task) if t}
+                done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                if handoff_task in done:
+                    logger.warning("Call %s: closing the stream so the desk takes over", active_call_id)
+                    await websocket.close(code=1000)
+                    break
+                if hangup_task in done:
+                    logger.info("Call %s: wound up, closing the stream", active_call_id)
+                    await websocket.close(code=1000)
+                    break
+                raw_text, receive_task = receive_task.result(), None
                 active_call_id, outbound_frames = await orch.async_process_exotel_ws_message(
                     raw_text, active_call_id=active_call_id
                 )
@@ -434,6 +433,8 @@ def create_app(
                     outcome_sub_id, queue = orch.subscribe_outcomes(active_call_id)
                     outcome_task = asyncio.create_task(_forward_outcomes(queue))
                     silence_task = asyncio.create_task(_silence_monitor_loop(orch, active_call_id))
+                    handoff_task = asyncio.create_task(orch.sessions[active_call_id].handoff.wait())
+                    hangup_task = asyncio.create_task(orch.sessions[active_call_id].hangup.wait())
 
                 for frame in outbound_frames:
                     await websocket.send_text(frame)
@@ -443,6 +444,9 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
+            await _cancel_task(receive_task)
+            await _cancel_task(handoff_task)
+            await _cancel_task(hangup_task)
             await _cancel_task(silence_task)
             await _cancel_task(outcome_task)
             if outcome_sub_id:
@@ -471,74 +475,10 @@ def create_app(
                 sr = sess.sample_rate if sess else orch.settings.sample_rate
                 await _ws_send_json(_serialize_voice_outcome(outcome, cid, sr, msg_type="agent_reply"))
 
-        async def _run_audio_turn(cid: str, pcm_bytes: bytes) -> None:
-            sess = orch.sessions.get(cid)
-            if sess is None:
-                return
-            try:
-                async for part in orch.async_stream_caller_turn(cid, pcm_bytes=pcm_bytes):
-                    kind = part["kind"]
-                    if kind == "caller_heard":
-                        a = part["assessment"]
-                        await _ws_send_json(
-                            {
-                                "type": "caller_heard",
-                                "call_id": cid,
-                                "caller_transcript": part["caller_transcript"],
-                                "emotion_state": a.state.value,
-                                "pace": a.adaptation.pace,
-                                "tone": a.adaptation.tone,
-                            }
-                        )
-                    elif kind == "agent_chunk":
-                        tts = part["tts"]
-                        a = part["assessment"]
-                        await _ws_send_json(
-                            {
-                                "type": "agent_chunk",
-                                "call_id": cid,
-                                "chunk_index": part["chunk_index"],
-                                "text_spoken": part["text_spoken"],
-                                "language": part["language"],
-                                "emotion_state": a.state.value,
-                                "pace": a.adaptation.pace,
-                                "tone": a.adaptation.tone,
-                                "tts_provider": tts.provider,
-                                "sample_rate": tts.sample_rate,
-                                "audio_b64": base64.b64encode(tts.pcm_bytes).decode("ascii") if tts.pcm_bytes else "",
-                                "audio_mp3_b64": base64.b64encode(tts.mp3_bytes).decode("ascii") if tts.mp3_bytes else "",
-                            }
-                        )
-                    elif kind == "agent_done":
-                        outcome = part["outcome"]
-                        await _ws_send_json(
-                            _serialize_voice_outcome(
-                                outcome,
-                                cid,
-                                sess.sample_rate,
-                                extra={"streamed": True, "audio_b64": ""},
-                            )
-                        )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("Streaming voice turn failed for %s: %s", cid, exc)
-
-        async def _run_text_turn(cid: str, text: str, pcm_bytes: bytes) -> None:
-            sess = orch.sessions.get(cid)
-            if sess is None:
-                return
-            try:
-                outcome = await orch.async_process_caller_turn(
-                    cid,
-                    transcript_text=text,
-                    pcm_bytes=pcm_bytes,
-                )
-                await _ws_send_json(_serialize_voice_outcome(outcome, cid, sess.sample_rate))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("Text voice turn failed for %s: %s", cid, exc)
+        async def _run_turn(cid: str, **turn: Any) -> None:
+            outcome = await orch.async_process_caller_turn(cid, **turn)
+            sess = orch.sessions[cid]
+            await _ws_send_json(_serialize_voice_outcome(outcome, cid, sess.sample_rate))
 
         try:
             while True:
@@ -551,7 +491,7 @@ def create_app(
                         continue
                     session, start_outcome = await orch.async_start_call(
                         call_id=msg.get("call_id"),
-                        caller_phone=str(msg.get("caller_phone") or "+919840099108"),
+                        caller_phone=str(msg.get("caller_phone") or ""),
                         sample_rate=int(msg.get("sample_rate") or orch.settings.sample_rate),
                         language=str(msg.get("language") or orch.settings.default_language),
                         lock_language=bool(msg.get("lock_language", False)),
@@ -585,38 +525,18 @@ def create_app(
                     session.last_caller_activity_monotonic = time.monotonic()
                     session.shock_checked_in = False
                 elif mtype == "audio_utterance":
-                    pcm_b64 = str(msg.get("pcm_b64") or "")
-                    pcm_bytes = base64.b64decode(pcm_b64) if pcm_b64 else b""
+                    pcm_bytes = base64.b64decode(str(msg.get("pcm_b64") or ""))
                     session.caller_currently_speaking = False
                     session.last_caller_activity_monotonic = time.monotonic()
                     if pcm_bytes:
-                        await _cancel_task(active_turn_task)
-                        active_turn_task = asyncio.create_task(_run_audio_turn(call_id, pcm_bytes))
+                        active_turn_task = orch._spawn(_run_turn(call_id, pcm_bytes=pcm_bytes))
                 elif mtype == "text_turn":
                     text = str(msg.get("text") or "").strip()
-                    profile = str(msg.get("profile") or "auto")
                     session.caller_currently_speaking = False
                     session.last_caller_activity_monotonic = time.monotonic()
-                    pcm_bytes = (
-                        synthesize_test_audio(profile, duration_s=1.6, sample_rate=session.sample_rate)
-                        if profile in {"calm", "anxious", "panic", "silent"}
-                        else b""
-                    )
-                    await _cancel_task(active_turn_task)
-                    active_turn_task = asyncio.create_task(_run_text_turn(call_id, text, pcm_bytes))
-                elif mtype == "silence_tick":
-                    secs = float(msg.get("seconds") or 4.2)
-                    outcome = await orch.async_process_silence_tick(
-                        call_id,
-                        silence_seconds=secs,
-                        publish_outcome=False,
-                    )
-                    await _ws_send_json(
-                        _serialize_voice_outcome(outcome, call_id, session.sample_rate)
-                    )
+                    if text:
+                        active_turn_task = orch._spawn(_run_turn(call_id, transcript_text=text))
                 elif mtype == "barge_in":
-                    await _cancel_task(active_turn_task)
-                    active_turn_task = None
                     session.mark_bot_playback_done()
                     session.caller_currently_speaking = True
                     session.caller_speaking_started_monotonic = time.monotonic()

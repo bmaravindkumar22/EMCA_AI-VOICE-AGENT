@@ -1,15 +1,16 @@
-"""Convenience entrypoint to run the Emotion-Assisted Voice Agent from the repo root in terminal."""
+"""Start the voice agent: python run_voice_agent.py"""
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 
-_ORCH_DIR = Path(__file__).resolve().parent / "backend" / "voice-orchestrator"
-if str(_ORCH_DIR) not in sys.path:
-    sys.path.insert(0, str(_ORCH_DIR))
+import uvicorn
 
-from app.cli import main  # noqa: E402
+_ORCH_DIR = Path(__file__).resolve().parent / "backend" / "voice-orchestrator"
+sys.path.insert(0, str(_ORCH_DIR))
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8080)
