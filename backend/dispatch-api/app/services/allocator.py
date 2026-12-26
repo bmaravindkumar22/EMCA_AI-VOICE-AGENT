@@ -60,6 +60,8 @@ class AmbulanceAllocator:
         self._pending_decisions: dict[str, asyncio.Future[str]] = {}
         self._active_tasks: dict[str, asyncio.Task[AllocationResult]] = {}
         self._http_client: httpx.AsyncClient | None = None
+        self._refused: set[tuple[str, str]] = set()  # (incident, ambulance) the driver rejected
+        self._alarmed: set[str] = set()
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:
@@ -112,8 +114,14 @@ class AmbulanceAllocator:
 
     async def _allocate_or_alarm(self, incident_id: str) -> AllocationResult:
         """If allocation crashes, log it and raise the dashboard alarm so a person takes over."""
+        deadline = time.monotonic() + self.settings.retry_window_seconds
         try:
-            return await self.allocate_for_incident(incident_id)
+            while True:
+                # A driver may come on duty, or notice the job, a little later.
+                result = await self.allocate_for_incident(incident_id)
+                if result.status != "MANUAL_OVERRIDE_REQUIRED" or time.monotonic() >= deadline:
+                    return result
+                await asyncio.sleep(self.settings.retry_every_seconds)
         except Exception as exc:
             logger.exception("Allocation failed for incident %s", incident_id)
             incident = await self.repo.get_incident(incident_id)
@@ -187,6 +195,8 @@ class AmbulanceAllocator:
         for amb, eta_res in ranked:
             if len(attempts) >= self.settings.max_dispatch_attempts:
                 break
+            if (incident.id, amb.id) in self._refused:
+                continue
 
             lock_token = await self.locks.acquire_ambulance_lock(
                 amb.id, ttl_seconds=self.settings.ambulance_lock_ttl_seconds
@@ -284,6 +294,8 @@ class AmbulanceAllocator:
                     )
 
                 final_status = OfferStatus.REJECTED if decision == "REJECT" else OfferStatus.TIMED_OUT
+                if final_status == OfferStatus.REJECTED:
+                    self._refused.add((incident.id, amb.id))
                 await self.repo.update_offer_status(offer.id, final_status)
                 await self.repo.update_ambulance_status(amb.id, AmbulanceStatus.AVAILABLE)
                 fail_ev = "dispatch.offer_rejected" if final_status == OfferStatus.REJECTED else "dispatch.offer_timed_out"
@@ -303,17 +315,19 @@ class AmbulanceAllocator:
 
         # All attempts exhausted or no available units -> critical hospital override alarm
         latest_inc = await self.repo.get_incident(incident.id) or incident
-        await self.ws_hub.broadcast_hospital(
-            latest_inc.hospital_id,
-            "dispatch.manual_intervention_required",
-            {
-                "incident_id": latest_inc.id,
-                "call_sid": latest_inc.exotel_call_sid,
-                "triage_severity": latest_inc.triage_severity.value,
-                "attempts_made": len(attempts),
-                "reason": "No ambulance accepted within threshold" if attempts else "No available ambulances in radius",
-            },
-        )
+        if incident.id not in self._alarmed:  # once, not on every retry
+            self._alarmed.add(incident.id)
+            await self.ws_hub.broadcast_hospital(
+                latest_inc.hospital_id,
+                "dispatch.manual_intervention_required",
+                {
+                    "incident_id": latest_inc.id,
+                    "call_sid": latest_inc.exotel_call_sid,
+                    "triage_severity": latest_inc.triage_severity.value,
+                    "attempts_made": len(attempts),
+                    "reason": "No ambulance accepted within threshold" if attempts else "No available ambulances in radius",
+                },
+            )
         return AllocationResult(status="MANUAL_OVERRIDE_REQUIRED", incident=latest_inc, attempts=attempts)
 
     async def respond_to_offer(

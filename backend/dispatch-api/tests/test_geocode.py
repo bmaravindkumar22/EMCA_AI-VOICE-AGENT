@@ -36,3 +36,8 @@ class TestGeocoder(unittest.IsolatedAsyncioTestCase):
         area = [result("Maduravoyal", 13.064, 80.167, "town")]
         place = await self.geocoder(porur, area).locate("Maduravoyal bridge", "", 13.08, 80.27)
         self.assertEqual((place.name, place.precise), ("Maduravoyal", False))
+
+    async def test_a_street_containing_the_name_is_not_the_area(self) -> None:
+        street = [result("Madurai veerar street", 13.05, 80.21, "residential")]
+        geo = self.geocoder(street, street, street, street, street, street)
+        self.assertIsNone(await geo.locate("Madurai Bridge", "Madurai", 13.08, 80.27))

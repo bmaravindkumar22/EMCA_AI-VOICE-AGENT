@@ -31,3 +31,6 @@ Thumbs.db
 # database dumps contain patient data
 backups/
 release/
+
+# Call logs hold what callers said
+logs/

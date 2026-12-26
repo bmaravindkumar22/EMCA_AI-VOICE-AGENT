@@ -119,7 +119,7 @@ class SarvamSpeechAdapter:
 
         if model.startswith(("bulbul:v3", "bulbul:v4")):
             state_val = adaptation.emotion_state.value
-            tts_temp = 0.7 if state_val in {"HIGH_PANIC", "SHOCK_SILENT"} else 0.85
+            tts_temp = 0.4 if state_val in {"HIGH_PANIC", "SHOCK_SILENT"} else 0.5  # low keeps the voice even and calm
             return {
                 "text": text,
                 "target_language_code": language_code,

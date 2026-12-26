@@ -54,7 +54,7 @@ class Geocoder:
         except (httpx.HTTPError, ValueError) as exc:
             raise GeocodeError(f"place search failed: {type(exc).__name__}") from exc
 
-    async def _find(self, text: str, lat: float, lng: float, reach: float) -> Place | None:
+    async def _find(self, text: str, lat: float, lng: float, reach: float, area_only: bool = False) -> Place | None:
         """One place inside the box whose name contains what was said. Several far-apart matches count as none."""
         words = [w for w in re.split(r"[\s,.]+", text.lower()) if w and w not in _FILLER]
         distinct = [w for w in words if w not in _KINDS]
@@ -77,17 +77,25 @@ class Geocoder:
         def is_area(result: dict) -> bool:
             return (result.get("addresstype") or result.get("type")) in _AREA_TYPES
 
+        def same_name(result: dict, wanted: list[str]) -> bool:
+            """An area must be called what was said: "Madurai veerar street" is not "Madurai"."""
+            got = [w for w in re.split(r"[\s,.]+", str(result.get("name") or "").lower())
+                   if w and w != "zone" and not w.isdigit()]
+            return len(got) == len(wanted) and all(g.startswith(w) for g, w in zip(got, wanted))
+
         results = await self._search(" ".join(words), lat, lng, reach)
-        exact = [r for r in results if named(r, words)]
+        exact = [r for r in results if named(r, words) and (not is_area(r) or same_name(r, words))]
+        if area_only:
+            exact = [r for r in exact if same_name(r, words)]  # some localities are not tagged as areas
         if exact:
             areas = [r for r in exact if is_area(r)]
             return only(areas[:1] or exact, True)
         results = await self._search(" ".join(distinct), lat, lng, reach)
-        return only([r for r in results if is_area(r) and named(r, distinct)][:1], False)
+        return only([r for r in results if is_area(r) and same_name(r, distinct)][:1], False)
 
     async def locate(self, landmark: str, area: str, lat: float, lng: float) -> Place | None:
         """Find the area first and look for the landmark only near it."""
-        around = await self._find(area, lat, lng, _REACH) if area.strip() else None
+        around = await self._find(area, lat, lng, _REACH, area_only=True) if area.strip() else None
         if around is None:
             return await self._find(landmark, lat, lng, _REACH) if landmark.strip() else None
         if landmark.strip():

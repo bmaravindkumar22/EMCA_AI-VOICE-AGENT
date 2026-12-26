@@ -90,6 +90,42 @@ def detect_language(text: str, current_lang: str = "ta-IN") -> str:
     return current_lang
 
 
+def _plain_reply(raw: str, language: str) -> dict[str, str] | None:
+    """The same model answering in ordinary words: its reply is still what it wants to say."""
+    text = raw.strip().strip('"').strip()
+    if not text or len(text) > 300 or any(mark in text for mark in ("{", "}", "```", '"spoken"')):
+        return None
+    script = {"ta": r"[\u0b80-\u0bff]", "hi": r"[\u0900-\u097f]"}.get(language[:2], r"[A-Za-z]")
+    if not re.search(script, text):
+        return None  # not the caller's language, so not something to say to them
+    return {"spoken": text}
+
+
+_CHECK_BREATHING = {
+    "ta": ("அவங்க மூச்சு விடுறாங்களா? நெஞ்சு ஏறி இறங்குதான்னு இப்போவே பாருங்க.",
+           "Are they breathing? Look right now whether the chest is rising and falling."),
+    "hi": ("क्या वो साँस ले रहे हैं? अभी देखिए कि छाती ऊपर-नीचे हो रही है या नहीं।",
+           "Are they breathing? Look right now whether the chest is rising and falling."),
+    "en": ("Are they breathing? Look right now whether their chest is rising and falling.",) * 2,
+}
+
+
+def _orders_compressions(spoken: str, english: str) -> bool:
+    """Chest compressions on someone who is breathing can injure them. The model has ordered them for "unconscious"."""
+    for sentence in re.findall(r"[^.?!।]+", f"{spoken}. {english}".lower()):
+        chest = any(w in sentence for w in ("நெஞ்ச", "மார்ப", "छाती", "सीने", "chest"))
+        press = any(w in sentence for w in ("அழுத்த", "दबा", "press", "push", "compress"))
+        if (chest and press) or "cpr" in sentence:
+            return True
+    return False
+
+
+def _without_drama(spoken: str) -> str:
+    """Drop the gasps the model likes to open with; callers found them overdone."""
+    calm = re.sub(r"^\s*(?:அய்யோ|ஐயோ|अरे|हाय|oh no|oh my god)\s*[,.!…]*\s*", "", spoken, flags=re.IGNORECASE)
+    return calm.replace("!", ".").strip() or spoken
+
+
 def _drop_sentences(
     spoken: str, english: str, words: tuple[str, ...], english_words: tuple[str, ...]
 ) -> tuple[str, str]:
@@ -405,11 +441,14 @@ class TriageConversationEngine:
 
         provider = f"sarvam:{self.settings.sarvam_llm_model}"
         # The model occasionally returns an empty object; ask the same model once more before failing.
-        for _ in range(2):
+        # Strict JSON mode answers "{}" to some short Tamil lines every time, so the second try drops it.
+        for json_mode in (True, False):
             raw = await self.sarvam.async_chat_completion(
-                [{"role": "system", "content": system_prompt}, *messages], json_mode=True
+                [{"role": "system", "content": system_prompt}, *messages], json_mode=json_mode
             )
             parsed = self.bedrock.parse_structured_reply(raw)
+            if not parsed and not json_mode:
+                parsed = _plain_reply(raw, record.language)
             spoken = str((parsed or {}).get("spoken") or "").strip()
             if spoken:
                 break
@@ -424,6 +463,10 @@ class TriageConversationEngine:
             spoken, parsed["english"] = _drop_sentences(spoken, str(parsed.get("english") or ""), ("?",), ("?",))
         if not record.assigned_ambulance:
             spoken, parsed["english"] = _without_false_promises(record.language, spoken, str(parsed.get("english") or ""))
+        spoken = _without_drama(spoken)
+        if record.breathing_status != "NOT_BREATHING" and _orders_compressions(spoken, str(parsed.get("english") or "")):
+            logger.warning("Call %s: removed a chest-compression order, not reported as not breathing", call_id[:8])
+            spoken, parsed["english"] = _CHECK_BREATHING.get(record.language[:2], _CHECK_BREATHING["en"])
         if record.sms_disabled:
             spoken, parsed["english"] = _drop_sentences(
                 spoken, str(parsed.get("english") or ""), ("sms", "link", "லிங்க்", "लिंक"), ("sms", "link")

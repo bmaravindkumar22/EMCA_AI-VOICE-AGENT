@@ -62,9 +62,16 @@ Bedrock and Polly are no longer used on calls, because the AWS account is blocke
 ## Waiting for the caller
 
 Barge-in: speaking over the agent for half a second stops its audio and records `agent.interrupted` with
-`stopReason: INTERRUPTED`. Turn-taking: `TURN_SENSITIVITY` is HIGH (1.2s), MEDIUM (1.7s, default) or LOW (2.2s).
+`stopReason: INTERRUPTED`. Turn-taking: `TURN_SENSITIVITY` is HIGH (0.8s), MEDIUM (1.2s, default) or LOW (1.8s). This deployment uses HIGH.
+On phone calls the first sentence of a reply is sent while the rest is still being voiced.
 The agent answers after that much quiet, ignores clicks, fillers such as "ஆ" and echo of its own voice, and
 checks in only after 9 seconds (16 once the caller has spoken).
+
+## Safety and dispatch fixes
+
+- A chest-compression order is replaced with a breathing check unless the patient is reported not breathing.
+- If no driver takes a job, the search repeats every 10 seconds for 10 minutes. A driver who rejected it is not asked again.
+- An area matches only a place with that name, not any street containing the word.
 
 ## Ending the call
 

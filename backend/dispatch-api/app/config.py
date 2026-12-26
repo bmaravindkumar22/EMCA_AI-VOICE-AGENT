@@ -41,6 +41,8 @@ class Settings:
     max_candidates: int = 5
     max_dispatch_attempts: int = 3
     offer_timeout_seconds: float = 30.0
+    retry_window_seconds: float = 600.0  # keep looking for a driver this long
+    retry_every_seconds: float = 10.0
     geocoder_url: str = "https://nominatim.openstreetmap.org"
     ambulance_lock_ttl_seconds: int = 20
     heartbeat_stale_seconds: float = 30.0

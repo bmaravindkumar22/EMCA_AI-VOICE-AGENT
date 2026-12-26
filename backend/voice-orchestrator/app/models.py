@@ -51,7 +51,7 @@ EMOTION_ADAPTATIONS: dict[EmotionState, VoiceAdaptation] = {
         tone="warm_efficient",
         pause_sensitivity="normal",
         polly_rate_ssml="100%",
-        conversational_strategy="They are steady. Be warm and clear, and keep things moving.",
+        conversational_strategy="They are steady. Be clear and keep things moving.",
     ),
     EmotionState.ANXIOUS_URGENT: VoiceAdaptation(
         emotion_state=EmotionState.ANXIOUS_URGENT,
@@ -60,7 +60,7 @@ EMOTION_ADAPTATIONS: dict[EmotionState, VoiceAdaptation] = {
         tone="reassuring_concise",
         pause_sensitivity="normal",
         polly_rate_ssml="97%",
-        conversational_strategy="They are worried. Show you understand the hurry, then give them one thing to do.",
+        conversational_strategy="They are worried. Be brief and steady, and give them one thing to do.",
     ),
     EmotionState.HIGH_PANIC: VoiceAdaptation(
         emotion_state=EmotionState.HIGH_PANIC,
@@ -69,7 +69,7 @@ EMOTION_ADAPTATIONS: dict[EmotionState, VoiceAdaptation] = {
         tone="calm_lower_register",
         pause_sensitivity="normal",
         polly_rate_ssml="93%",
-        conversational_strategy="They are panicking. Steady them first with one short, warm sentence, then one very simple question or step.",
+        conversational_strategy="They are panicking. Stay even and plain: one very simple question or step.",
     ),
     EmotionState.SHOCK_SILENT: VoiceAdaptation(
         emotion_state=EmotionState.SHOCK_SILENT,

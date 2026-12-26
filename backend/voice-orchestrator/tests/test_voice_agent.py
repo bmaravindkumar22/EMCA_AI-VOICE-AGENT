@@ -306,6 +306,37 @@ class TestVoiceAgent(unittest.IsolatedAsyncioTestCase):
         await self.orch.async_process_caller_turn("c1", pcm_bytes=b"\0" * 6400)
         self.assertEqual(self.session.triage.language, "hi-IN")
 
+    async def test_an_empty_json_reply_is_asked_again_in_plain_words(self) -> None:
+        async def answer(messages, json_mode=False):
+            return "{}" if json_mode else "அவங்க எங்க இருக்காங்க?"
+
+        self.orch.sarvam.async_chat_completion = AsyncMock(side_effect=answer)
+        out = await self.orch.async_process_caller_turn("c1", transcript_text="Accident ஆச்சு.")
+        self.assertEqual(out.reply.text_spoken, "அவங்க எங்க இருக்காங்க?")
+        self.assertEqual(errors(self.session), [])
+
+    async def test_no_compressions_for_someone_only_unconscious(self) -> None:
+        self.orch.sarvam.async_chat_completion = AsyncMock(return_value=json.dumps(
+            {"spoken": "அவங்க நெஞ்சு மேல கைய வச்சு வேகமா அழுத்துங்க. நிறுத்தாதீங்க!", "english": "Press hard."}))
+        out = await self.orch.async_process_caller_turn("c1", transcript_text="சுய நினைவு இல்ல")
+        self.assertNotIn("அழுத்துங்க", out.reply.text_spoken)
+        self.assertIn("மூச்சு விடுறாங்களா", out.reply.text_spoken)
+        self.session.triage.breathing_status = "NOT_BREATHING"
+        out = await self.orch.async_process_caller_turn("c1", transcript_text="மூச்சு இல்ல")
+        self.assertIn("அழுத்துங்க", out.reply.text_spoken)
+
+    async def test_the_first_sentence_is_sent_before_the_rest(self) -> None:
+        self.session.is_phone = True
+        self.session.mark_bot_playback_done()
+        _, queue = self.orch.subscribe_outcomes("c1")
+        self.orch.sarvam.async_chat_completion = AsyncMock(return_value=json.dumps(
+            {"spoken": "சரிங்க, கேட்டேன். அவங்க மூச்சு விடுறாங்களா?", "english": "Okay. Are they breathing?"}))
+        out = await self.orch.async_process_caller_turn("c1", transcript_text="help")
+        self.assertTrue(queue.get_nowait().outbound_exotel_frames)  # sentence one, already on its way
+        self.assertTrue(out.outbound_exotel_frames)  # sentence two
+        spoken = [c.kwargs["text"] for c in self.orch.sarvam.async_synthesize_pcm.await_args_list[-2:]]
+        self.assertEqual(sorted(spoken), sorted(["சரிங்க, கேட்டேன்.", "அவங்க மூச்சு விடுறாங்களா?"]))
+
     async def test_a_click_or_a_filler_gets_no_reply(self) -> None:
         click = b"\0" * 640
         self.session.voiced_bytes = len(click)
@@ -332,7 +363,7 @@ class TestVoiceAgent(unittest.IsolatedAsyncioTestCase):
         for i in range(0, len(speech), 1600):
             await self.orch.async_process_exotel_ws_message(frame(speech[i : i + 1600]), "c1")
         self.orch.sarvam.async_transcribe_pcm.assert_not_awaited()
-        for _ in range(20):  # 2 s of quiet
+        for _ in range(20):  # 2 s of quiet, more than any sensitivity needs
             await self.orch.async_process_exotel_ws_message(frame(b"\0" * 1600), "c1")
         await settle(self.orch)
         self.orch.sarvam.async_transcribe_pcm.assert_awaited_once()

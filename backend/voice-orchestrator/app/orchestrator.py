@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import logging
 import time
 import uuid
@@ -40,7 +41,7 @@ logger = logging.getLogger("emca")
 # Exotel phone audio is cut into turns at the caller's pauses.
 # People in distress pause mid-sentence; answering sooner than this talks over them.
 # Quiet that ends the caller's turn. HIGH answers soonest, LOW waits longest for people who pause a lot.
-TURN_SILENCE_S = {"HIGH": 1.2, "MEDIUM": 1.7, "LOW": 2.2}
+TURN_SILENCE_S = {"HIGH": 0.8, "MEDIUM": 1.2, "LOW": 1.8}
 # Less speech than this is a click or a breath, not an answer.
 MIN_SPEECH_S = 0.25
 # Sounds that carry no answer; replying to them talks over the person who is still thinking.
@@ -58,6 +59,12 @@ CLOSE_AT_LATEST_S = 45.0
 PLACE_TRIES = 6  # caller turns without a usable place before a person takes over
 # Without these the caller cannot be helped by the agent, so a person has to take over.
 HANDOFF_SERVICES = {"sarvam_stt", "sarvam_tts", "sarvam_llm", "aws_bedrock", "aws_polly", "voice_agent"}
+
+
+def _split_first_sentence(text: str) -> tuple[str, str]:
+    """("first sentence", "the rest"), or (text, "") when there is nothing worth splitting."""
+    match = re.match(r"(.{6,}?[.?!।])\s+(.{8,})$", text.strip(), re.S)
+    return (match.group(1), match.group(2)) if match else (text, "")
 
 
 @dataclass
@@ -87,6 +94,7 @@ class CallSession:
     audio_buffer: bytearray = field(default_factory=bytearray)
     voiced_bytes: int = 0
     interrupt_bytes: int = 0
+    interruptions: int = 0
     tried_landmark: str = ""
     mass_alerted: bool = False
     language_chosen: bool = False  # the caller asked for it, so stop guessing
@@ -124,8 +132,11 @@ class CallSession:
     ) -> None:
         sr = sample_rate or self.sample_rate
         duration_s = len(pcm_bytes) / max(1, sr * 2)
+        now = time.monotonic()
+        # Audio sent while earlier audio is still playing is queued behind it.
+        start = max(now, self.bot_speaking_until_monotonic) if self.bot_speaking else now
         self.bot_speaking = True
-        self.bot_speaking_until_monotonic = time.monotonic() + max(0.3, duration_s)
+        self.bot_speaking_until_monotonic = start + max(0.3, duration_s)
         if client_playback:
             self.client_playback_active = True
 
@@ -342,6 +353,39 @@ class VoiceOrchestrator:
             self.report_error(session, exc)
             return None
 
+    async def _speak_reply(
+        self, session: CallSession, text: str, assessment: EmotionAssessment
+    ) -> tuple[TTSOutput | None, list[str]]:
+        """Voice a reply. On a phone call the first sentence is sent while the rest is still being made.
+
+        Returns the audio still to be sent.
+        """
+        first, rest = _split_first_sentence(text)
+        listening = any(call == session.call_id for call, _ in self._outcome_listeners.values())
+        still_talking = session.voiced_bytes >= STILL_TALKING_S * session.sample_rate * 2
+        if not (rest and session.is_phone and listening) or still_talking:
+            tts = await self._speak(session, text, assessment)
+            if tts is None:
+                return None, []
+            session.mark_bot_speaking(tts.pcm_bytes, sample_rate=tts.sample_rate)
+            return tts, build_exotel_media_frames(session.stream_sid, tts.pcm_bytes)
+
+        later = asyncio.create_task(self._speak(session, rest, assessment))
+        head = await self._speak(session, first, assessment)
+        if head is None:
+            later.cancel()
+            return None, []
+        interruptions = session.interruptions
+        session.mark_bot_speaking(head.pcm_bytes, sample_rate=head.sample_rate)
+        self._publish_outcome(session.call_id, TurnOutcome(
+            outbound_exotel_frames=build_exotel_media_frames(session.stream_sid, head.pcm_bytes)
+        ))
+        tail = await later
+        if tail is None or session.interruptions != interruptions:
+            return head, []  # they spoke over the first sentence: do not carry on with the second
+        session.mark_bot_speaking(tail.pcm_bytes, sample_rate=tail.sample_rate)
+        return tail, build_exotel_media_frames(session.stream_sid, tail.pcm_bytes)
+
     async def _deliver(
         self,
         session: CallSession,
@@ -356,11 +400,7 @@ class VoiceOrchestrator:
             assessment = replace(
                 assessment, adaptation=replace(assessment.adaptation, pace=1.12, polly_rate_ssml="110%")
             )
-        tts = await self._speak(session, reply.text_spoken, assessment)
-        frames: list[str] = []
-        if tts is not None:
-            frames = build_exotel_media_frames(session.stream_sid, tts.pcm_bytes)
-            session.mark_bot_speaking(tts.pcm_bytes, sample_rate=tts.sample_rate)
+        tts, frames = await self._speak_reply(session, reply.text_spoken, assessment)
 
         session.transcript.append(
             TranscriptEntry(
@@ -382,6 +422,8 @@ class VoiceOrchestrator:
                 },
             )
         )
+        logger.info("Call %s: agent [%s] %s | %s", session.call_id[:8], reply.language, reply.text_spoken,
+                    reply.text_english)
         self._emit(session, events)
         return TurnOutcome(
             reply=reply, assessment=assessment, tts=tts, outbound_exotel_frames=frames,
@@ -412,6 +454,7 @@ class VoiceOrchestrator:
             lock_language=lock_language or is_phone,
         )
         self.tools.register_record(record)
+        logger.info("Call %s: started (%s)", cid[:8], "phone" if is_phone else "test console")
         session = CallSession(
             call_id=cid,
             stream_sid=stream_sid or f"stream-{uuid.uuid4().hex[:8]}",
@@ -540,6 +583,7 @@ class VoiceOrchestrator:
                 text_english="", emotion_label=assessment.state.value, confidence=assessment.confidence,
             )
             session.transcript.append(caller_entry)
+            logger.info("Call %s: caller [%s] %s", session.call_id[:8], session.triage.language, text)
 
         try:
             reply, sms_error = await self.engine.async_handle_caller_turn(session.triage, text, assessment)
@@ -856,6 +900,12 @@ class VoiceOrchestrator:
             return
         if session.triage.status == "CALL_ACTIVE":
             session.triage.status = "CALL_ENDED"
+        reason = (
+            "passed to the desk" if session.handoff.is_set()
+            else "wound up after the ambulance was given" if session.hangup.is_set()
+            else "the caller or the phone network hung up"
+        )
+        logger.info("Call %s: ended, %s", call_id[:8], reason)
         session.ended = True
         session.mark_bot_playback_done()
         self._emit(
@@ -944,6 +994,7 @@ class VoiceOrchestrator:
                 if session.interrupt_bytes >= BARGE_IN_SPEECH_S * session.sample_rate * 2:
                     session.interrupt_bytes = 0
                     session.mark_bot_playback_done()
+                    session.interruptions += 1
                     session.clear_voiced_bytes += int(BARGE_IN_SPEECH_S * session.sample_rate * 2)
                     outbound.append(build_exotel_clear_frame(session.stream_sid))
                     self._emit(session, [AgentEvent(
