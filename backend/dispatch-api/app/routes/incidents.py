@@ -115,7 +115,9 @@ async def locate_by_landmark(
     if hospital is None:
         raise HTTPException(status_code=409, detail="No hospital is set up to search around")
     try:
-        place = await Geocoder(c.settings.geocoder_url).locate(body.landmark, body.area, hospital.lat, hospital.lng)
+        geocoder = Geocoder(c.settings.geocoder_url)
+        search = geocoder.best_guess if c.settings.auto_accept_seconds > 0 else geocoder.locate
+        place = await search(body.landmark, body.area, hospital.lat, hospital.lng)
         logger.warning("Place search landmark=%r area=%r -> %s", body.landmark, body.area, place and place.name)
     except GeocodeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc

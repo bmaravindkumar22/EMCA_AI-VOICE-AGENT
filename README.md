@@ -159,7 +159,8 @@ The migrations seed sample ambulances. Replace them with real vehicles and drive
 ### Demo mode (no driver needed)
 
 Set `DISPATCH_AUTO_ACCEPT_SECONDS=5` and restart the dispatch API. Each job is accepted after 5 seconds, ambulances
-stay free for the next call and their stored positions are used. **No real ambulance moves**, so set it back to `0`
+stay free for the next call and their stored positions are used. Place names are matched loosely (Overpass, then all of
+India), and places far from Chennai are timed as if an ambulance were nearby. **No real ambulance moves**, so set it back to `0`
 after the demo.
 
 ### Driver page and app

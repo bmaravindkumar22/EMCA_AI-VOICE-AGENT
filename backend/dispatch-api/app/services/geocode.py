@@ -7,10 +7,13 @@ own instance for real traffic.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from dataclasses import dataclass
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 # Search this far around the hospital, in degrees (about 40 km).
 _REACH = 0.38
@@ -35,9 +38,87 @@ class Place:
     precise: bool  # False when only the surrounding area was found
 
 
+def _words(text: str) -> list[str]:
+    return [w for w in re.split(r"[\s,.]+", text.lower()) if w and w not in _FILLER]
+
+
 class Geocoder:
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, overpass_url: str = "https://overpass-api.de/api/interpreter") -> None:
         self.base_url = base_url.rstrip("/")
+        self.overpass_url = overpass_url
+
+    async def _overpass(self, words: list[str], lat: float, lng: float, reach: float) -> Place | None:
+        """The closest map object whose name has these words in this order. Finds parts of longer names."""
+        # Whole words only: "VIT" must not match "Saivite".
+        pattern = ".*".join(f"(^|[ .(]){re.sub(r'[^a-z0-9]', '.', w)}($|[ .,)])" for w in words)
+        box = f"{lat - reach},{lng - reach},{lat + reach},{lng + reach}"
+        query = f'[out:json][timeout:8];nwr["name"~"{pattern}",i]({box});out center 40;'
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(
+                    self.overpass_url, data={"data": query},
+                    headers={"User-Agent": "emergency-dispatch-prototype/0.1"},
+                )
+            resp.raise_for_status()
+            found = [
+                (float(point["lat"]), float(point["lon"]), str(e["tags"]["name"]))
+                for e in resp.json()["elements"]
+                if (point := e.get("center") or e).get("lat") is not None
+            ]
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            logger.error("Overpass search failed: %s", type(exc).__name__)
+            return None
+        if not found:
+            return None
+        best = min(found, key=lambda p: (p[0] - lat) ** 2 + (p[1] - lng) ** 2)
+        return Place(best[0], best[1], best[2], False)
+
+    async def _anywhere_in_india(self, query: str) -> Place | None:
+        await asyncio.sleep(1.1)
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                resp = await client.get(
+                    f"{self.base_url}/search",
+                    params={"q": query, "format": "jsonv2", "limit": 1, "countrycodes": "in"},
+                    headers={"User-Agent": "emergency-dispatch-prototype/0.1"},
+                )
+            resp.raise_for_status()
+            results = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.error("Country-wide place search failed: %s", type(exc).__name__)
+            return None
+        if not results:
+            return None
+        first = results[0]
+        return Place(float(first["lat"]), float(first["lon"]), str(first.get("name") or query), False)
+
+    async def best_guess(self, landmark: str, area: str, lat: float, lng: float) -> Place | None:
+        """Demo mode: take the likeliest match for whatever was said. Too loose to send a real ambulance on."""
+        try:
+            strict = await self.locate(landmark, area, lat, lng)
+        except GeocodeError as exc:
+            logger.error("%s", exc)
+            strict = None
+        if strict and strict.precise:
+            return strict
+        near = (strict.lat, strict.lng, 0.05) if strict else (lat, lng, _REACH)
+        words = _words(landmark)
+        distinct = [w for w in words if w not in _KINDS]
+        # A named town that is not around here must not be answered with a namesake that is.
+        elsewhere = bool(area.strip()) and strict is None
+        if distinct and not elsewhere:
+            for needed in (words, distinct) if words != distinct else (words,):
+                place = await self._overpass(needed, *near)
+                if place:
+                    return place
+        if strict:
+            return strict
+        for query in dict.fromkeys((f"{landmark} {area}".strip(), area.strip(), landmark.strip())):
+            if query and any(w not in _KINDS for w in _words(query)):
+                place = await self._anywhere_in_india(query)
+                if place:
+                    return place
+        return None
 
     async def _search(self, query: str, lat: float, lng: float, reach: float) -> list[dict]:
         await asyncio.sleep(1.1)  # the public server allows about one request a second

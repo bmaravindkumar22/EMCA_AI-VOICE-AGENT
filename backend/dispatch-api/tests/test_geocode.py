@@ -41,3 +41,10 @@ class TestGeocoder(unittest.IsolatedAsyncioTestCase):
         street = [result("Madurai veerar street", 13.05, 80.21, "residential")]
         geo = self.geocoder(street, street, street, street, street, street)
         self.assertIsNone(await geo.locate("Madurai Bridge", "Madurai", 13.08, 80.27))
+
+    async def test_best_guess_falls_back_to_overpass_then_the_whole_country(self) -> None:
+        geo = self.geocoder([], [])
+        geo._overpass = AsyncMock(return_value=None)
+        geo._anywhere_in_india = AsyncMock(return_value="far away")
+        self.assertEqual(await geo.best_guess("Murugar temple", "", 13.08, 80.27), "far away")
+        geo._overpass.assert_awaited()

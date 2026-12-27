@@ -147,18 +147,21 @@ class AmbulanceAllocator:
         raw_candidates = await self.repo.find_candidate_ambulances(
             lat=incident.lat,
             lng=incident.lng,
-            radius_meters=self.settings.search_radius_meters,
+            radius_meters=5e6 if demo else self.settings.search_radius_meters,
             max_heartbeat_age_s=1e9 if demo else self.settings.heartbeat_stale_seconds,
             limit=self.settings.max_candidates,
         )
         if not raw_candidates:
             return []
 
+        def start(amb: Ambulance, dist_m: float) -> tuple[float, float]:
+            # Demo: a place far from every sample unit is timed as if one stood a few kilometres away.
+            if demo and dist_m > self.settings.search_radius_meters:
+                return incident.lat + 0.03, incident.lng
+            return amb.lat or incident.lat, amb.lng or incident.lng
+
         etas = await asyncio.gather(
-            *(
-                self.eta.estimate_eta(amb.lat or incident.lat, amb.lng or incident.lng, incident.lat, incident.lng)
-                for amb, _ in raw_candidates
-            )
+            *(self.eta.estimate_eta(*start(amb, dist), incident.lat, incident.lng) for amb, dist in raw_candidates)
         )
         paired = list(zip((amb for amb, _ in raw_candidates), etas))
 
