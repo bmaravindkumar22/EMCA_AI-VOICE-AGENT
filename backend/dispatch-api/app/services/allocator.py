@@ -142,11 +142,13 @@ class AmbulanceAllocator:
         incident: Incident,
     ) -> list[tuple[Ambulance, ETAResult]]:
         assert incident.lat is not None and incident.lng is not None
+        # In demo mode no driver app is sending positions, so the stored ones never count as stale.
+        demo = self.settings.auto_accept_seconds > 0
         raw_candidates = await self.repo.find_candidate_ambulances(
             lat=incident.lat,
             lng=incident.lng,
             radius_meters=self.settings.search_radius_meters,
-            max_heartbeat_age_s=self.settings.heartbeat_stale_seconds,
+            max_heartbeat_age_s=1e9 if demo else self.settings.heartbeat_stale_seconds,
             limit=self.settings.max_candidates,
         )
         if not raw_candidates:
@@ -249,19 +251,23 @@ class AmbulanceAllocator:
                 self._push_tasks.add(push)
                 push.add_done_callback(self._push_tasks.discard)
 
+                auto = self.settings.auto_accept_seconds
                 try:
                     decision = await asyncio.wait_for(
                         decision_future,
-                        timeout=self.settings.offer_timeout_seconds,
+                        timeout=auto or self.settings.offer_timeout_seconds,
                     )
                 except asyncio.TimeoutError:
-                    decision = "TIMEOUT"
+                    decision = "ACCEPT" if auto else "TIMEOUT"
                 finally:
                     self._pending_decisions.pop(offer.id, None)
 
                 if decision == "ACCEPT":
                     accepted_offer = await self.repo.update_offer_status(offer.id, OfferStatus.ACCEPTED)
-                    dispatched_amb = await self.repo.update_ambulance_status(amb.id, AmbulanceStatus.DISPATCHED)
+                    # No driver will ever finish a demo trip, so the unit stays free for the next caller.
+                    dispatched_amb = await self.repo.update_ambulance_status(
+                        amb.id, AmbulanceStatus.AVAILABLE if auto else AmbulanceStatus.DISPATCHED
+                    )
                     updated_inc = await self.repo.set_incident_dispatch(
                         incident.id,
                         status=IncidentStatus.AMBULANCE_EN_ROUTE,

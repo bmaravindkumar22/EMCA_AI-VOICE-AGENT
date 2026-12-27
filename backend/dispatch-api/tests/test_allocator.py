@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import unittest
+from datetime import timedelta
 from pathlib import Path
 
 _DISPATCH_DIR = Path(__file__).resolve().parents[1]
@@ -147,6 +148,29 @@ class TestAmbulanceAllocator(unittest.TestCase):
             # All offered units returned to AVAILABLE
             for amb in await self.repo.list_ambulances():
                 self.assertEqual(amb.status, AmbulanceStatus.AVAILABLE)
+
+        asyncio.run(_run())
+
+    def test_demo_mode_accepts_without_a_driver_and_keeps_the_unit_free(self) -> None:
+        async def _run() -> None:
+            self.allocator.settings = Settings(auto_accept_seconds=0.05)
+            for amb in await self.repo.list_ambulances():
+                amb.last_heartbeat_at -= timedelta(days=1)  # no driver app running
+            for n in range(5):  # more calls than there are ambulances
+                inc = await self.repo.create_incident(
+                    IncidentCreateRequest(exotel_call_sid=f"call-demo-{n}", caller_phone="+919840033333")
+                )
+                await self.repo.set_incident_location(
+                    inc.id,
+                    lat=13.0827,
+                    lng=80.2707,
+                    accuracy_m=8.0,
+                    address_text="Chennai Central",
+                    location_status=LocationStatus.RECEIVED,
+                )
+                result = await self.allocator.allocate_for_incident(inc.id)
+                self.assertEqual(result.status, "DISPATCHED")
+                self.assertEqual(result.offer.offer_status, OfferStatus.ACCEPTED)
 
         asyncio.run(_run())
 

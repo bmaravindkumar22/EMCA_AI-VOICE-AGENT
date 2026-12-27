@@ -41,6 +41,8 @@ class Settings:
     max_candidates: int = 5
     max_dispatch_attempts: int = 3
     offer_timeout_seconds: float = 30.0
+    # Demo mode for when nobody is on the driver side: accept each offer after this many seconds. 0 turns it off.
+    auto_accept_seconds: float = 0.0
     retry_window_seconds: float = 600.0  # keep looking for a driver this long
     retry_every_seconds: float = 10.0
     geocoder_url: str = "https://nominatim.openstreetmap.org"
@@ -101,6 +103,7 @@ class Settings:
             search_radius_meters=float(os.getenv("DISPATCH_SEARCH_RADIUS_METERS", "20000")),
             max_candidates=int(os.getenv("DISPATCH_MAX_CANDIDATES", "5")),
             max_dispatch_attempts=int(os.getenv("DISPATCH_MAX_ATTEMPTS", "3")),
+            auto_accept_seconds=float(os.getenv("DISPATCH_AUTO_ACCEPT_SECONDS", "0")),
             geocoder_url=os.getenv("GEOCODER_URL", "https://nominatim.openstreetmap.org"),
             offer_timeout_seconds=float(os.getenv("DISPATCH_OFFER_TIMEOUT_SECONDS", "30.0")),
             ambulance_lock_ttl_seconds=int(os.getenv("DISPATCH_LOCK_TTL_SECONDS", "20")),

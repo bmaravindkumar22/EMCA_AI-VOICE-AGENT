@@ -156,6 +156,12 @@ The migrations seed sample ambulances. Replace them with real vehicles and drive
 2. Passthru applet, synchronous, with URL `https://<VOICE_DOMAIN>/api/v1/exotel/next`: on 200 go to step 3, on 302 go to Hangup.
 3. **Connect applet that rings the staffed desk.** Failed and handed-over calls arrive here. Without it they just end.
 
+### Demo mode (no driver needed)
+
+Set `DISPATCH_AUTO_ACCEPT_SECONDS=5` and restart the dispatch API. Each job is accepted after 5 seconds, ambulances
+stay free for the next call and their stored positions are used. **No real ambulance moves**, so set it back to `0`
+after the demo.
+
 ### Driver page and app
 
 The driver web page is served by the dispatch API at `/driver/`. It shares location only while the page is open with
